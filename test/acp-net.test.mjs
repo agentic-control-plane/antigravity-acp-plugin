@@ -96,9 +96,10 @@ test('4. a proxy refusal (407/403) goes direct once; if that fails too, the erro
       assert.equal(gw.seen.length, 1)
 
       // Gateway down as well: one more CONNECT, one direct attempt, both named.
+      // (A fresh ~/.acp: the direct 200 above started a proxy skip in `dir`.)
       gw.close()
       await assert.rejects(
-        acpFetch(`${gw.base}/govern/tool-use`, makeInit(), { env: {}, dir }),
+        acpFetch(`${gw.base}/govern/tool-use`, makeInit(), { env: {}, dir: netDir({ proxy: proxy.url, caFile: CERT }) }),
         (err) => {
           assert.match(err.message, new RegExp(`proxy 127\\.0\\.0\\.1:\\d+ refused the connection \\(HTTP ${status}\\); direct connection also failed`))
           assert.equal(err.httpStatus, undefined)
@@ -238,9 +239,10 @@ test('an unreachable proxy without caFile goes direct through the bare platform 
     assert.equal(calls[0][1], init)
 
     // Direct fails too: both hops are named, no credentials.
+    // (A fresh ~/.acp: the direct 200 above started a proxy skip in `dir`.)
     globalThis.fetch = async () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } }) }
     await assert.rejects(
-      acpFetch(url, makeInit(), { env: {}, dir }),
+      acpFetch(url, makeInit(), { env: {}, dir: netDir({ proxy: 'http://127.0.0.1:1', caFile: null }) }),
       /proxy 127\.0\.0\.1:1 (unreachable \(.+\)|did not answer); direct connection also failed \(ENOTFOUND\)/,
     )
 
