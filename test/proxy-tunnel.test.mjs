@@ -22,6 +22,12 @@ function hookEnv(gw, network) {
   return env
 }
 
+/** A machine that has reached ACP before: the outage posture applies. */
+function connected(env) {
+  writeFileSync(join(env.HOME, '.acp', 'first-contact'), '{"at":"2026-01-01T00:00:00.000Z","client":"test/0"}\n')
+  return env
+}
+
 function agyPayload(command = 'npm test') {
   return { workspacePaths: ['/tmp/project'], toolCall: { name: 'run_command', args: { command } } }
 }
@@ -91,7 +97,7 @@ test('d2. a proxy refusal with the gateway also unreachable direct: the outage p
     const proxy = await startConnectProxy()
     try {
       proxy.status = status
-      const env = hookEnv({ base: `https://localhost:${port}` }, { proxy: proxy.url, caFile: CERT })
+      const env = connected(hookEnv({ base: `https://localhost:${port}` }, { proxy: proxy.url, caFile: CERT }))
 
       const background = await decide(agyPayload(), 'pre_tool_use', env)
       assert.equal(background.out.decision, 'deny')
@@ -130,7 +136,7 @@ test('e. caFile only: direct TLS, trusted, proxy untouched', needsCert, async ()
 
 test('f. no network.json: the untrusted gateway certificate is unreachable (fail closed)', needsCert, async () => {
   await withStubs(undefined, async (gw) => {
-    const env = hookEnv(gw, null)
+    const env = connected(hookEnv(gw, null))
     const { out } = await decide(agyPayload(), 'pre_tool_use', env)
     assert.equal(out.decision, 'deny')
     assert.ok(out.reason.includes('Gateway unreachable'))

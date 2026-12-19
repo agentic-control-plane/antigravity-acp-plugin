@@ -45,8 +45,8 @@ An ACP `ask` is sent to Antigravity as **`force_ask`**, which is meant to show a
 
 Antigravity's hook core is **fail-closed**: a crashed, timed-out, or non-zero-exiting hook blocks the tool call. This hook therefore always answers in JSON with exit 0, including in its own crash handling, and carries its own posture for gateway trouble:
 
-- **Interactive sessions**: if the gateway is unreachable, it fails **open**, loudly: `[ACP] ⚠ UNGOVERNED` on stderr and a durable line in `~/.acp/lapse.log`. The session keeps running.
-- **Unattended tiers**: fail **closed**. With nobody watching, a call that can't be checked is blocked.
+- **Interactive sessions**: if the gateway is unreachable, it fails **open**, loudly: `[ACP] ⚠ UNGOVERNED` on stderr and a durable line in `~/.acp/lapse.log`. The session keeps running. On a machine that has never reached ACP (see below), the warning is the "not protected yet" notice instead, shown at most once every 10 minutes; every unchecked call still gets its `lapse.log` line.
+- **Unattended tiers**: fail **closed**. With nobody watching, a call that can't be checked is blocked. The exception is a machine that has never reached ACP (no `~/.acp/first-contact`): there every tier proceeds with a "not protected yet" notice and a `lapse.log` line, unless `ACP_FAIL_MODE=closed` or `~/.acp/failmode` says `closed`. This applies only when ACP could not be reached (network error, timeout, 5xx); any other error status from the gateway keeps the fail-closed posture. Ephemeral unattended machines (CI runners, fresh containers) start without `first-contact` every time, so provision `~/.acp/failmode` containing `closed` there to keep them fail-closed from the first call.
 - One retry on transport failure; HTTP error statuses are the server answering and are never retried.
 - The internal decision budget is 4s, well under the registered 30s timeout, so the hook always answers before the harness's error path.
 

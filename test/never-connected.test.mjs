@@ -1,0 +1,274 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { decide, notProtectedMessage, failureDetail, neverConnected, operatorFailClosed, HOOK_VERSION } from '../hook.mjs'
+
+const FIRST_CONTACT = '{"at":"2026-01-01T00:00:00.000Z","client":"test/0"}\n'
+
+/** Gateway stub. `reply(req, res)` answers; a handler that never answers is a dead gateway. */
+async function startStub(reply) {
+  const server = createServer((req, res) => {
+    req.resume()
+    req.on('end', () => reply(req, res))
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  return {
+    base: `http://127.0.0.1:${server.address().port}`,
+    close: () => { server.closeAllConnections?.(); server.close() },
+  }
+}
+
+const dead = () => startStub(() => { /* never answers */ })
+const status = (code, body = '{}') => startStub((req, res) => { res.statusCode = code; res.setHeader('content-type', 'application/json'); res.end(body) })
+const verdict = (json) => status(200, JSON.stringify(json))
+
+async function withStub(start, fn) {
+  const stub = await start()
+  try { return await fn(stub) } finally { stub.close() }
+}
+
+function newHome({ firstContact = false } = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'agy-acp-never-'))
+  mkdirSync(join(home, '.acp'), { recursive: true })
+  if (firstContact) writeFileSync(join(home, '.acp', 'first-contact'), FIRST_CONTACT)
+  return home
+}
+
+function makeEnv(home, base, extra = {}) {
+  return { HOME: home, ACP_BEARER_TOKEN: 'gsk_test', ACP_GOVERN_BASE: base, ACP_AGENT_TIER: 'background', ACP_CHECK_TIMEOUT_MS: '300', ...extra }
+}
+
+const payload = () => ({ conversationId: 'never-conv', workspacePaths: ['/tmp/project'], toolCall: { name: 'run_command', args: { command: 'npm test' } } })
+const lapseLines = (home) => readFileSync(join(home, '.acp', 'lapse.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+const firstContactPath = (home) => join(home, '.acp', 'first-contact')
+
+test('1-3. dead gateway, never connected: allow, notice at most once per 10 minutes, a lapse line per call', async () => {
+  const home = newHome()
+  await withStub(dead, async (gw) => {
+    const env = makeEnv(home, gw.base)
+
+    const first = await decide(payload(), 'pre_tool_use', env)
+    assert.equal(first.out.decision, 'allow')
+    assert.ok(first.warn.includes("This machine isn't protected yet"), first.warn)
+    assert.equal(first.warn, notProtectedMessage('request timed out'))
+    assert.equal(first.deny, undefined)
+    let lines = lapseLines(home)
+    assert.equal(lines.length, 1)
+    assert.equal(lines[0].posture, 'never-connected')
+    assert.equal(lines[0].tier, 'background')
+    assert.equal(lines[0].kind, 'UNGOVERNED')
+    assert.ok(readFileSync(join(home, '.acp', 'lapse.log'), 'utf8').includes('"posture":"never-connected"'))
+    assert.equal(existsSync(firstContactPath(home)), false)
+
+    const second = await decide(payload(), 'pre_tool_use', env)
+    assert.equal(second.out.decision, 'allow')
+    assert.equal(second.warn, undefined)
+    lines = lapseLines(home)
+    assert.equal(lines.length, 2)
+    assert.ok(lines.every((l) => l.posture === 'never-connected'))
+
+    writeFileSync(join(home, '.acp', 'notices', 'not-protected'), new Date(Date.now() - 11 * 60 * 1000).toISOString())
+    const third = await decide(payload(), 'pre_tool_use', env)
+    assert.equal(third.out.decision, 'allow')
+    assert.ok(third.warn.includes("This machine isn't protected yet"), third.warn)
+  })
+})
+
+test('4. dead gateway, first-contact present: background stays blocked as before', async () => {
+  const home = newHome({ firstContact: true })
+  await withStub(dead, async (gw) => {
+    const { out, deny } = await decide(payload(), 'pre_tool_use', makeEnv(home, gw.base))
+    assert.equal(deny, true)
+    assert.equal(out.decision, 'deny')
+    assert.ok(out.reason.includes('stays blocked'), out.reason)
+  })
+  assert.equal(readFileSync(firstContactPath(home), 'utf8'), FIRST_CONTACT)
+})
+
+test('5. the first verdict writes first-contact once; afterwards a dead gateway blocks', async () => {
+  const home = newHome()
+  await withStub(() => verdict({ decision: 'allow' }), async (gw) => {
+    const { out } = await decide(payload(), 'pre_tool_use', makeEnv(home, gw.base))
+    assert.equal(out.decision, 'allow')
+  })
+  const written = readFileSync(firstContactPath(home), 'utf8')
+  assert.ok(written.endsWith('\n'))
+  assert.equal(written.trim().split('\n').length, 1)
+  const record = JSON.parse(written)
+  assert.ok(!Number.isNaN(Date.parse(record.at)), record.at)
+  assert.equal(record.client, `antigravity-hook/${HOOK_VERSION}`)
+
+  await withStub(dead, async (gw) => {
+    const { out, deny } = await decide(payload(), 'pre_tool_use', makeEnv(home, gw.base))
+    assert.equal(deny, true)
+    assert.equal(out.decision, 'deny')
+    assert.ok(out.reason.includes('stays blocked'), out.reason)
+  })
+
+  await new Promise((r) => setTimeout(r, 5))
+  await withStub(() => verdict({ decision: 'allow' }), async (gw) => {
+    const { out } = await decide(payload(), 'pre_tool_use', makeEnv(home, gw.base))
+    assert.equal(out.decision, 'allow')
+  })
+  assert.equal(readFileSync(firstContactPath(home), 'utf8'), written)
+})
+
+test('5b. a deny or ask verdict also counts as an answer; the post-call audit does not', async () => {
+  for (const decision of ['deny', 'ask']) {
+    const home = newHome()
+    await withStub(() => verdict({ decision, reason: 'r' }), async (gw) => {
+      await decide(payload(), 'pre_tool_use', makeEnv(home, gw.base))
+    })
+    assert.ok(existsSync(firstContactPath(home)), decision)
+  }
+  const home = newHome()
+  await withStub(() => verdict({ action: 'pass' }), async (gw) => {
+    await decide(payload(), 'post_tool_use', makeEnv(home, gw.base))
+  })
+  assert.equal(existsSync(firstContactPath(home)), false)
+})
+
+test('6. a 401 or 403 is handled as before, never as never-connected', async () => {
+  for (const [code, text] of [[401, 'Unauthorized'], [403, 'Forbidden']]) {
+    for (const firstContact of [false, true]) {
+      const home = newHome({ firstContact })
+      await withStub(() => status(code), async (gw) => {
+        const result = await decide(payload(), 'pre_tool_use', makeEnv(home, gw.base))
+        assert.deepEqual(result, {
+          out: {
+            decision: 'deny',
+            reason: `[ACP] Gateway unreachable (HTTP ${code} ${text}) — background tier stays blocked when policy can't be consulted (fail-closed for unattended agents; interactive sessions fail open).`,
+          },
+          deny: true,
+        })
+      })
+      assert.equal(existsSync(firstContactPath(home)), firstContact)
+      assert.equal(existsSync(join(home, '.acp', 'lapse.log')), false)
+    }
+  }
+})
+
+test('7. a 503 on a never-connected machine proceeds with the notice', async () => {
+  const home = newHome()
+  await withStub(() => status(503), async (gw) => {
+    const { out, warn } = await decide(payload(), 'pre_tool_use', makeEnv(home, gw.base))
+    assert.equal(out.decision, 'allow')
+    assert.equal(warn, notProtectedMessage('HTTP 503 Service Unavailable'))
+  })
+  assert.equal(existsSync(firstContactPath(home)), false)
+})
+
+test('8. an operator fail-closed choice keeps unattended tiers blocked on a never-connected machine', async () => {
+  await withStub(dead, async (gw) => {
+    const fileHome = newHome()
+    writeFileSync(join(fileHome, '.acp', 'failmode'), 'closed\n')
+    const byFile = await decide(payload(), 'pre_tool_use', makeEnv(fileHome, gw.base))
+    assert.equal(byFile.out.decision, 'deny')
+    assert.ok(byFile.out.reason.includes('stays blocked'), byFile.out.reason)
+
+    const envHome = newHome()
+    const byEnv = await decide(payload(), 'pre_tool_use', makeEnv(envHome, gw.base, { ACP_FAIL_MODE: 'closed' }))
+    assert.equal(byEnv.out.decision, 'deny')
+    assert.ok(byEnv.out.reason.includes('stays blocked'), byEnv.out.reason)
+
+    // An ACP_FAIL_MODE value other than open/closed is ignored: the file decides.
+    const junkHome = newHome()
+    writeFileSync(join(junkHome, '.acp', 'failmode'), 'closed')
+    const junk = await decide(payload(), 'pre_tool_use', makeEnv(junkHome, gw.base, { ACP_FAIL_MODE: 'sometimes' }))
+    assert.equal(junk.out.decision, 'deny')
+
+    // ACP_FAIL_MODE=open is an explicit choice too: it wins over a file that says closed.
+    const openHome = newHome()
+    writeFileSync(join(openHome, '.acp', 'failmode'), 'closed')
+    const open = await decide(payload(), 'pre_tool_use', makeEnv(openHome, gw.base, { ACP_FAIL_MODE: 'open' }))
+    assert.equal(open.out.decision, 'allow')
+    assert.equal(open.deny, undefined)
+
+    // A failmode that exists but cannot be read keeps today's posture.
+    const unreadableHome = newHome()
+    mkdirSync(join(unreadableHome, '.acp', 'failmode'))
+    const unreadable = await decide(payload(), 'pre_tool_use', makeEnv(unreadableHome, gw.base))
+    assert.equal(unreadable.out.decision, 'deny')
+    assert.ok(unreadable.out.reason.includes('stays blocked'), unreadable.out.reason)
+  })
+})
+
+test('8b. operatorFailClosed reads only a cleanly absent failmode as "not chosen"', () => {
+  const home = newHome()
+  const dir = join(home, '.acp')
+  assert.equal(operatorFailClosed(dir, {}), false)
+  writeFileSync(join(dir, 'failmode'), 'open\n')
+  assert.equal(operatorFailClosed(dir, {}), false)
+  writeFileSync(join(dir, 'failmode'), ' Closed \n')
+  assert.equal(operatorFailClosed(dir, {}), true)
+  assert.equal(operatorFailClosed(dir, { ACP_FAIL_MODE: 'open' }), false)
+  // <dir> is a plain file, so reading <dir>/failmode fails with ENOTDIR, not ENOENT.
+  assert.equal(operatorFailClosed(join(dir, 'failmode'), {}), true)
+})
+
+test('6b. any other HTTP status is the gateway answering: never-connected does not apply', async () => {
+  for (const [code, text] of [[400, 'Bad Request'], [404, 'Not Found'], [429, 'Too Many Requests']]) {
+    const home = newHome()
+    await withStub(() => status(code), async (gw) => {
+      const result = await decide(payload(), 'pre_tool_use', makeEnv(home, gw.base))
+      assert.deepEqual(result, {
+        out: {
+          decision: 'deny',
+          reason: `[ACP] Gateway unreachable (HTTP ${code} ${text}) — background tier stays blocked when policy can't be consulted (fail-closed for unattended agents; interactive sessions fail open).`,
+        },
+        deny: true,
+      })
+    })
+    assert.equal(existsSync(firstContactPath(home)), false)
+    assert.equal(existsSync(join(home, '.acp', 'lapse.log')), false)
+  }
+})
+
+test('9. interactive tier, never connected: allow with the not-protected notice, not the outage warning', async () => {
+  const home = newHome()
+  await withStub(dead, async (gw) => {
+    const { out, warn } = await decide(payload(), 'pre_tool_use', makeEnv(home, gw.base, { ACP_AGENT_TIER: 'interactive' }))
+    assert.equal(out.decision, 'allow')
+    assert.ok(warn.includes("isn't protected yet"), warn)
+    assert.ok(!warn.includes('UNGOVERNED'), warn)
+  })
+})
+
+test('10. first-contact that is not a plain file still reads as connected', async () => {
+  const home = newHome()
+  mkdirSync(firstContactPath(home))
+  await withStub(dead, async (gw) => {
+    const { out, deny } = await decide(payload(), 'pre_tool_use', makeEnv(home, gw.base))
+    assert.equal(deny, true)
+    assert.equal(out.decision, 'deny')
+  })
+})
+
+test('10b. an lstat error other than ENOENT reads as connected', () => {
+  const home = newHome()
+  const dir = join(home, '.acp')
+  assert.equal(neverConnected(dir), true)
+  // <dir> is a plain file, so lstat of <dir>/first-contact fails with ENOTDIR.
+  const notADir = join(dir, 'plain-file')
+  writeFileSync(notADir, 'x')
+  assert.equal(neverConnected(notADir), false)
+})
+
+test('notice names the certificate cause when the detail shows one', () => {
+  const plain = notProtectedMessage('fetch failed: ECONNREFUSED')
+  assert.ok(plain.startsWith("[ACP] This machine isn't protected yet: ACP has never been reached from here (fetch failed: ECONNREFUSED). "))
+  assert.ok(plain.endsWith('Unchecked calls are listed in ~/.acp/lapse.log.'))
+  assert.ok(!plain.includes('certificate'))
+  assert.ok(notProtectedMessage('fetch failed: SELF_SIGNED_CERT_IN_CHAIN').includes("pick up your company's certificate"))
+})
+
+test('failureDetail adds the system error code to a bare message', () => {
+  assert.equal(failureDetail(Object.assign(new Error('fetch failed'), { cause: { code: 'SELF_SIGNED_CERT_IN_CHAIN' } }), 't'), 'fetch failed: SELF_SIGNED_CERT_IN_CHAIN')
+  assert.equal(failureDetail(Object.assign(new Error('x (ENOTFOUND)'), { cause: { code: 'ENOTFOUND' } }), 't'), 'x (ENOTFOUND)')
+  assert.equal(failureDetail(Object.assign(new Error('aborted'), { name: 'AbortError' }), 'request timed out'), 'request timed out')
+  assert.equal(failureDetail(undefined, 't'), 'network error')
+})
