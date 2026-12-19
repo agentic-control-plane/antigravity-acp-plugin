@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync, symlinkSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, symlinkSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -85,15 +85,66 @@ test('3. NO_PROXY bypasses the proxy but still trusts caFile', needsCert, async 
   })
 })
 
-test('4. a proxy refusal (407) is reported and nothing else is tried', needsCert, async () => {
-  await withStubs(undefined, async (gw, proxy) => {
+test('4. a proxy refusal (407/403) goes direct once; if that fails too, the error names both', needsCert, async () => {
+  for (const status of [407, 403]) {
+    await withStubs(undefined, async (gw, proxy) => {
+      proxy.status = status
+      const dir = netDir({ proxy: proxy.url, caFile: CERT })
+      const res = await acpFetch(`${gw.base}/govern/tool-use`, makeInit(), { env: {}, dir })
+      assert.equal(res.status, 200)
+      assert.equal(proxy.connects.length, 1)
+      assert.equal(gw.seen.length, 1)
+
+      // Gateway down as well: one more CONNECT, one direct attempt, both named.
+      gw.close()
+      await assert.rejects(
+        acpFetch(`${gw.base}/govern/tool-use`, makeInit(), { env: {}, dir }),
+        (err) => {
+          assert.match(err.message, new RegExp(`proxy 127\\.0\\.0\\.1:\\d+ refused the connection \\(HTTP ${status}\\); direct connection also failed`))
+          assert.equal(err.httpStatus, undefined)
+          return true
+        },
+      )
+      assert.equal(proxy.connects.length, 2)
+    })
+  }
+})
+
+test('4b. a proxy refusal without caFile goes direct through the bare platform fetch', async () => {
+  const proxy = await startConnectProxy()
+  const original = globalThis.fetch
+  try {
     proxy.status = 407
-    const dir = netDir({ proxy: proxy.url, caFile: CERT })
+    const calls = []
+    globalThis.fetch = async (url) => { calls.push(String(url)); return new Response('{"decision":"allow"}') }
+    const url = 'https://govern.example.test/govern/tool-use'
+    const res = await acpFetch(url, makeInit(), { env: { HTTPS_PROXY: proxy.url }, dir: netDir() })
+    assert.equal((await res.json()).decision, 'allow')
+    assert.deepEqual(calls, [url])
+    assert.equal(proxy.connects.length, 1)
+  } finally {
+    globalThis.fetch = original
+    proxy.close()
+  }
+})
+
+test('4c. a caFile over the size cap, or not a regular file, is not read', needsCert, async () => {
+  await withStubs(undefined, async (gw) => {
+    // The real certificate, padded past 4 MB: trusted only if the file were read.
+    const big = join(netDir(), 'big.pem')
+    writeFileSync(big, readFileSync(CERT, 'utf8') + '\n'.repeat(4 * 1024 * 1024 + 1))
     await assert.rejects(
-      acpFetch(`${gw.base}/govern/tool-use`, makeInit(), { env: {}, dir }),
-      /proxy 127\.0\.0\.1:\d+ refused the connection \(HTTP 407\)/,
+      acpFetch(`${gw.base}/govern/tool-use`, makeInit(), { env: {}, dir: netDir({ proxy: null, caFile: big }) }),
+      /secure connection to localhost failed/,
     )
-    assert.equal(gw.seen.length, 0)
+    // A directory named as the caFile: skipped, never thrown.
+    await assert.rejects(
+      acpFetch(`${gw.base}/govern/tool-use`, makeInit(), { env: {}, dir: netDir({ proxy: null, caFile: netDir() }) }),
+      /secure connection to localhost failed/,
+    )
+    // The same certificate at normal size is trusted, so the cap is what refused it.
+    const res = await acpFetch(`${gw.base}/govern/tool-use`, makeInit(), { env: {}, dir: netDir({ proxy: null, caFile: CERT }) })
+    assert.equal(res.status, 200)
   })
 })
 

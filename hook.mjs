@@ -47,7 +47,7 @@
  * than rely on env vars reaching the hook.
  */
 
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, lstatSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, lstatSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, isAbsolute } from 'node:path'
 
@@ -72,6 +72,11 @@ import { join, isAbsolute } from 'node:path'
 // direct instead (a laptop that left the office network still has the
 // office proxy in network.json).
 const NET_PROXY_CONNECT_MS = 1000;
+
+// A CA file larger than this is not read: a certificate bundle is far
+// smaller, and a synchronous read of a huge file or a device would stall
+// the hook past its own timeout.
+const NET_CA_MAX_BYTES = 4 * 1024 * 1024;
 
 function netAbortError() {
   const e = new Error("This operation was aborted");
@@ -179,7 +184,12 @@ async function netLoadCa(route) {
   const ca = [...tls.rootCertificates];
   for (const f of [route.extraCaFile, route.caFile]) {
     if (!f) continue;
-    try { ca.push(readFileSync(f, "utf8")); } catch { /* unreadable: keep the rest */ }
+    try {
+      // Regular files of bundle size only (symlinks followed): never a FIFO or device.
+      const st = statSync(f);
+      if (!st.isFile() || st.size > NET_CA_MAX_BYTES) continue;
+      ca.push(readFileSync(f, "utf8"));
+    } catch { /* unreadable: keep the rest */ }
   }
   return ca;
 }
@@ -321,9 +331,10 @@ export async function tunnelFetch(url, init = {}, route) {
     try {
       rawSocket = await netProxyConnect(http, route, signal);
     } catch (err) {
-      // The proxy answered with a refusal, or the caller gave up: report that.
-      // The proxy could not be reached at all: go direct (off the office network).
-      if (!err?.proxyUnreachable) throw err;
+      // The caller gave up: report that. The proxy could not be reached (off
+      // the office network) or refused the tunnel (it does not carry this
+      // host): go direct, once. If that fails too, the error names both.
+      if (!err?.proxyUnreachable && !err?.proxyRefused) throw err;
       proxyNote = err.message;
       if (!route.caFile) {
         try { return await fetch(url, init); }
@@ -676,8 +687,9 @@ export async function decide(payload, event, env = process.env) {
       // Retry once before applying the fail posture:
       // slow answers are cold starts, so the retry lands on a warm instance.
       // Retry only a transport failure — an HTTP status is the server answering.
-      // A proxy refusal (407/403) is the proxy answering too: asking again is not retried.
-      if (first?.httpStatus !== undefined || first?.proxyRefused) throw first
+      // A proxy refusal already went direct inside acpFetch; if that failed
+      // too it is a transport failure like any other.
+      if (first?.httpStatus !== undefined) throw first
       data = await post(govern, headers, '/govern/tool-use', base, timeoutMs, env)
     }
   } catch (error) {
