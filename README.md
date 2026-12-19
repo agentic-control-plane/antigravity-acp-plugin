@@ -75,7 +75,11 @@ Live-verified end to end (agy 1.1.21, 2026-08-26): the hook fires in real turns 
 node --test test/*.test.mjs
 ~~~
 
-21 offline tests (15 in `hook.test.mjs`, 6 in `conformance.test.mjs`) against a mock gateway: payload parsing, canonical mapping, deny/force_ask/allow, both fail postures, config-file tier resolution, retry discipline, PostToolUse noise filtering, receipts.
+47 offline tests (15 in `hook.test.mjs`, 6 in `conformance.test.mjs`, 6 in `native-ask.test.mjs`, 12 in `acp-net.test.mjs`, 8 in `proxy-tunnel.test.mjs`) against a mock gateway: payload parsing, canonical mapping, deny/force_ask/allow, both fail postures, config-file tier resolution, retry discipline, PostToolUse noise filtering, receipts. The network tests run against a local CONNECT proxy and TLS stub, using a throwaway localhost certificate made with `openssl` at run time; they are skipped when `openssl` is not installed.
+
+## Proxies and company certificates
+
+If your network sends HTTPS through a proxy, ACP uses it. Antigravity starts hooks with a reduced environment, so the reliable source is the proxy the installer saved in `~/.acp/network.json`; `HTTPS_PROXY` (and `NO_PROXY`) is used when it reaches the hook. If your company inspects HTTPS with its own certificate, let the installer save it. With none of these set, nothing changes.
 
 ## License
 
