@@ -115,6 +115,48 @@ test('d2. a proxy refusal with the gateway also unreachable direct: the outage p
   }
 })
 
+// Antigravity has no key-rejected outcome: every HTTP error status from ACP
+// gets the outage posture with the status named, and is not retried. A
+// transport failure is retried once.
+test('d3. proxy refused, and ACP answers the direct attempt with its 401: the status is ACP\'s answer, not retried', needsCert, async () => {
+  await withStubs(() => ({ status: 401, json: { ok: false, reason: 'unauthenticated' } }), async (gw, proxy) => {
+    proxy.status = 407
+    const env = hookEnv(gw, { proxy: proxy.url, caFile: CERT })
+    const { out } = await decide(agyPayload(), 'pre_tool_use', env)
+    assert.equal(out.decision, 'deny')
+    assert.ok(out.reason.includes('Gateway unreachable (HTTP 401'), out.reason)
+    assert.ok(!out.reason.includes('not from ACP'), out.reason)
+    assert.equal(gw.seen.filter((s) => s.url === '/govern/tool-use').length, 1, 'answered once, directly')
+  })
+})
+
+for (const status of [401, 403]) {
+  test(`d4. proxy refused, and a ${status} block page on the direct attempt: a failed connection, retried, then the outage posture`, needsCert, async () => {
+    await withStubs(() => ({ status, raw: '<html>Blocked by your network administrator</html>', type: 'text/html' }), async (gw, proxy) => {
+      proxy.status = 407
+      const env = hookEnv(gw, { proxy: proxy.url, caFile: CERT })
+      const { out } = await decide(agyPayload(), 'pre_tool_use', env)
+      assert.equal(out.decision, 'deny')
+      assert.ok(out.reason.includes('Gateway unreachable'), out.reason)
+      assert.ok(out.reason.includes(`direct connection got HTTP ${status} that is not from ACP`), out.reason)
+      assert.ok(!out.reason.includes('gsk_test'))
+      assert.equal(gw.seen.filter((s) => s.url === '/govern/tool-use').length, 2, 'retried as a transport failure')
+    })
+  })
+}
+
+test('d5. through a working proxy (the normal path), a 401 without ACP\'s body is still ACP\'s answer, as before', needsCert, async () => {
+  await withStubs(() => ({ status: 401, raw: '', type: 'text/plain' }), async (gw, proxy) => {
+    const env = hookEnv(gw, { proxy: proxy.url, caFile: CERT })
+    const { out } = await decide(agyPayload(), 'pre_tool_use', env)
+    assert.equal(out.decision, 'deny')
+    assert.ok(out.reason.includes('Gateway unreachable (HTTP 401'), out.reason)
+    assert.ok(!out.reason.includes('not from ACP'), out.reason)
+    assert.ok(proxy.connects.length >= 1, 'the check went through the proxy')
+    assert.equal(gw.seen.filter((s) => s.url === '/govern/tool-use').length, 1)
+  })
+})
+
 async function closedPort() {
   const { createServer } = await import('node:net')
   const server = createServer()
