@@ -48,8 +48,8 @@
  * A machine that has never had an answer from ACP (no ~/.acp/first-contact)
  * proceeds on every tier with a rate-limited "not protected yet" notice and a
  * lapse.log line, unless the operator chose to fail closed. After the first
- * answer the posture above applies unchanged; a gateway that answers with a
- * non-5xx error status (a rejected key 401/403, a 400, a 429) always gets it.
+ * answer the posture above applies unchanged; a rejected key (401/403) always
+ * gets it.
  */
 
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, lstatSync, statSync, openSync, fstatSync, closeSync, writeSync, fchmodSync, renameSync, constants } from 'node:fs'
@@ -629,10 +629,9 @@ export function operatorFailClosed(dir, env = process.env) {
 export function notProtectedMessage(detail) {
   const cert = /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|certificate/i.test(String(detail))
   return `[ACP] This machine isn't protected yet: ACP has never been reached from here (${detail}). `
-    + 'This call ran without a policy check and was not recorded. '
-    + 'Check that your network allows https://govern.agenticcontrolplane.com (a proxy or firewall may be blocking it), then re-run the installer. '
-    + (cert ? "The certificate was not trusted, which usually means a company proxy inspects HTTPS: re-running the installer lets it pick up your company's certificate. " : '')
-    + 'Unchecked calls are listed in ~/.acp/lapse.log.'
+    + 'This call was not checked by ACP; it is listed in ~/.acp/lapse.log. '
+    + 'Check that your network allows https://govern.agenticcontrolplane.com (a proxy or firewall may be blocking it), then re-run the installer.'
+    + (cert ? " The certificate was not trusted, which usually means a company proxy inspects HTTPS: re-running the installer lets it pick up your company's certificate." : '')
 }
 
 /** Reason text for a failed policy check: today's text, plus the system error code when there is one
@@ -930,19 +929,19 @@ export async function decide(payload, event, env = process.env) {
     }
   } catch (error) {
     const detail = failureDetail(error, 'request timed out')
-    // Never-connected machine: proceed loudly on every tier, but only when ACP
-    // could not be reached (transport failure or 5xx). Any other HTTP status is
-    // the gateway answering (a rejected key 401/403, a 400, a 429), and that and
-    // an operator's fail-closed choice keep the posture below.
-    const unreachable = error?.httpStatus === undefined || error.httpStatus >= 500
-    if (unreachable && !operatorFailClosed(acpDir(env), env) && neverConnected(acpDir(env))) {
+    // Never-connected machine: proceed loudly on every tier unless the key was
+    // rejected (401/403) or the operator chose to fail closed; those keep the
+    // posture below. Any other failure, including an HTTP status such as 404
+    // or 429 from whatever answered, counts as ACP not reached.
+    const keyRejected = error?.httpStatus === 401 || error?.httpStatus === 403
+    if (!keyRejected && !operatorFailClosed(acpDir(env), env) && neverConnected(acpDir(env))) {
       lapseLine({ kind: 'UNGOVERNED', tool: call.toolName, tier, detail, posture: 'never-connected' }, env)
       return claimNotProtectedNotice(acpDir(env))
         ? { out: ALLOW, warn: notProtectedMessage(detail) }
         : { out: ALLOW }
     }
     if (tier === 'interactive') {
-      lapseLine({ kind: 'UNGOVERNED', tool: call.toolName, tier, detail })
+      lapseLine({ kind: 'UNGOVERNED', tool: call.toolName, tier, detail }, env)
       const warn = `[ACP] ⚠ UNGOVERNED: gateway unreachable (${detail}) — ${call.toolName} proceeded WITHOUT policy check. Lapse logged to ~/.acp/lapse.log.`
       return { out: ALLOW, warn }
     }

@@ -134,13 +134,26 @@ for (const status of [401, 403]) {
   test(`d4. proxy refused, and a ${status} block page on the direct attempt: a failed connection, retried, then the outage posture`, needsCert, async () => {
     await withStubs(() => ({ status, raw: '<html>Blocked by your network administrator</html>', type: 'text/html' }), async (gw, proxy) => {
       proxy.status = 407
-      const env = hookEnv(gw, { proxy: proxy.url, caFile: CERT })
+      const env = connected(hookEnv(gw, { proxy: proxy.url, caFile: CERT }))
       const { out } = await decide(agyPayload(), 'pre_tool_use', env)
       assert.equal(out.decision, 'deny')
       assert.ok(out.reason.includes('Gateway unreachable'), out.reason)
       assert.ok(out.reason.includes(`direct connection got HTTP ${status} that is not from ACP`), out.reason)
       assert.ok(!out.reason.includes('gsk_test'))
       assert.equal(gw.seen.filter((s) => s.url === '/govern/tool-use').length, 2, 'retried as a transport failure')
+    })
+  })
+
+  test(`d4b. the same ${status} block page on a machine that has never reached ACP: proceeds with the not-protected notice`, needsCert, async () => {
+    await withStubs(() => ({ status, raw: '<html>Blocked by your network administrator</html>', type: 'text/html' }), async (gw, proxy) => {
+      proxy.status = 407
+      const env = hookEnv(gw, { proxy: proxy.url, caFile: CERT })
+      const { out, warn, deny } = await decide(agyPayload(), 'pre_tool_use', env)
+      assert.equal(out.decision, 'allow')
+      assert.equal(deny, undefined)
+      assert.ok(warn.startsWith("[ACP] This machine isn't protected yet"), warn)
+      assert.ok(warn.includes(`direct connection got HTTP ${status} that is not from ACP`), warn)
+      assert.ok(!warn.includes('gsk_test'))
     })
   })
 }

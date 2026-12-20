@@ -210,9 +210,24 @@ test('8b. operatorFailClosed reads only a cleanly absent failmode as "not chosen
   assert.equal(operatorFailClosed(join(dir, 'failmode'), {}), true)
 })
 
-test('6b. any other HTTP status is the gateway answering: never-connected does not apply', async () => {
-  for (const [code, text] of [[400, 'Bad Request'], [404, 'Not Found'], [429, 'Too Many Requests']]) {
+test('6b. any other HTTP status on a never-connected machine proceeds with the notice', async () => {
+  for (const [code, text] of [[400, 'Bad Request'], [404, 'Not Found'], [407, 'Proxy Authentication Required'], [429, 'Too Many Requests']]) {
     const home = newHome()
+    await withStub(() => status(code), async (gw) => {
+      const { out, warn, deny } = await decide(payload(), 'pre_tool_use', makeEnv(home, gw.base))
+      assert.equal(out.decision, 'allow', String(code))
+      assert.equal(deny, undefined)
+      // fetch itself fails on a bare 407, so its detail is the transport error.
+      assert.equal(warn, notProtectedMessage(code === 407 ? 'fetch failed' : `HTTP ${code} ${text}`))
+    })
+    assert.equal(existsSync(firstContactPath(home)), false)
+    assert.equal(lapseLines(home)[0].posture, 'never-connected')
+  }
+})
+
+test('6c. the same statuses on a machine that has connected keep unattended tiers blocked', async () => {
+  for (const [code, text] of [[404, 'Not Found'], [429, 'Too Many Requests']]) {
+    const home = newHome({ firstContact: true })
     await withStub(() => status(code), async (gw) => {
       const result = await decide(payload(), 'pre_tool_use', makeEnv(home, gw.base))
       assert.deepEqual(result, {
@@ -223,9 +238,32 @@ test('6b. any other HTTP status is the gateway answering: never-connected does n
         deny: true,
       })
     })
-    assert.equal(existsSync(firstContactPath(home)), false)
-    assert.equal(existsSync(join(home, '.acp', 'lapse.log')), false)
   }
+})
+
+test('6d. a 200 that is not a verdict (captive portal HTML) leaves first-contact unset and proceeds with the notice', async () => {
+  const home = newHome()
+  const portal = () => startStub((req, res) => { res.statusCode = 200; res.setHeader('content-type', 'text/html'); res.end('<html><body>Sign in to the network</body></html>') })
+  await withStub(portal, async (gw) => {
+    const { out, warn, deny } = await decide(payload(), 'pre_tool_use', makeEnv(home, gw.base))
+    assert.equal(out.decision, 'allow')
+    assert.equal(deny, undefined)
+    assert.ok(warn.startsWith("[ACP] This machine isn't protected yet"), warn)
+  })
+  assert.equal(existsSync(firstContactPath(home)), false)
+})
+
+test('9b. interactive outage on a connected machine writes its lapse line under the hook environment home', async () => {
+  const home = newHome({ firstContact: true })
+  await withStub(dead, async (gw) => {
+    const { out, warn } = await decide(payload(), 'pre_tool_use', makeEnv(home, gw.base, { ACP_AGENT_TIER: 'interactive' }))
+    assert.equal(out.decision, 'allow')
+    assert.ok(warn.includes('UNGOVERNED'), warn)
+  })
+  const lines = lapseLines(home)
+  assert.equal(lines.length, 1)
+  assert.equal(lines[0].tier, 'interactive')
+  assert.equal(lines[0].posture, undefined)
 })
 
 test('9. interactive tier, never connected: allow with the not-protected notice, not the outage warning', async () => {
@@ -261,7 +299,8 @@ test('10b. an lstat error other than ENOENT reads as connected', () => {
 test('notice names the certificate cause when the detail shows one', () => {
   const plain = notProtectedMessage('fetch failed: ECONNREFUSED')
   assert.ok(plain.startsWith("[ACP] This machine isn't protected yet: ACP has never been reached from here (fetch failed: ECONNREFUSED). "))
-  assert.ok(plain.endsWith('Unchecked calls are listed in ~/.acp/lapse.log.'))
+  assert.ok(plain.includes('This call was not checked by ACP; it is listed in ~/.acp/lapse.log. '))
+  assert.ok(plain.endsWith('then re-run the installer.'))
   assert.ok(!plain.includes('certificate'))
   assert.ok(notProtectedMessage('fetch failed: SELF_SIGNED_CERT_IN_CHAIN').includes("pick up your company's certificate"))
 })
