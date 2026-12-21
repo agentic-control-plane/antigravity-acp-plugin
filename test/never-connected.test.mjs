@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -250,6 +250,98 @@ test('6d. a 200 that is not a verdict (captive portal HTML) leaves first-contact
     assert.equal(deny, undefined)
     assert.ok(warn.startsWith("[ACP] This machine isn't protected yet"), warn)
   })
+  assert.equal(existsSync(firstContactPath(home)), false)
+})
+
+test('6e. a 4xx carrying an ACP deny on a never-connected machine is applied as a verdict and marks first contact', async () => {
+  for (const code of [429, 403]) {
+    const home = newHome()
+    await withStub(() => status(code, JSON.stringify({ decision: 'deny', reason: 'rate' })), async (gw) => {
+      const { out, warn, deny } = await decide(payload(), 'pre_tool_use', makeEnv(home, gw.base))
+      assert.equal(deny, true, String(code))
+      assert.equal(out.decision, 'deny')
+      assert.equal(out.reason, '[ACP] Denied by policy: rate')
+      assert.equal(warn, undefined)
+    })
+    assert.equal(existsSync(firstContactPath(home)), true, String(code))
+    assert.equal(existsSync(join(home, '.acp', 'lapse.log')), false)
+  }
+})
+
+test('6f. a 4xx carrying an ACP ask on a never-connected machine prompts (force_ask) and marks first contact', async () => {
+  const home = newHome()
+  await withStub(() => status(429, JSON.stringify({ decision: 'ask', reason: 'confirm' })), async (gw) => {
+    const { out } = await decide(payload(), 'pre_tool_use', makeEnv(home, gw.base, { ACP_AGENT_TIER: 'interactive' }))
+    assert.equal(out.decision, 'force_ask')
+    assert.equal(out.reason, '[ACP] Approval required: confirm')
+  })
+  assert.equal(existsSync(firstContactPath(home)), true)
+})
+
+test('6g. a 4xx block page without a verdict keeps the never-connected notice and writes no first-contact', async () => {
+  const blockPage = (code) => () => startStub((req, res) => { res.statusCode = code; res.setHeader('content-type', 'text/html'); res.end('<html><body>Blocked by policy</body></html>') })
+  for (const [code, text] of [[429, 'Too Many Requests'], [404, 'Not Found']]) {
+    const home = newHome()
+    await withStub(blockPage(code), async (gw) => {
+      const { out, warn, deny } = await decide(payload(), 'pre_tool_use', makeEnv(home, gw.base))
+      assert.equal(out.decision, 'allow')
+      assert.equal(deny, undefined)
+      assert.equal(warn, notProtectedMessage(`HTTP ${code} ${text}`))
+    })
+    assert.equal(existsSync(firstContactPath(home)), false)
+  }
+  // A 403 block page is still read as a rejected key, never as never-connected or an answer.
+  const home = newHome()
+  await withStub(blockPage(403), async (gw) => {
+    const { out, deny } = await decide(payload(), 'pre_tool_use', makeEnv(home, gw.base))
+    assert.equal(deny, true)
+    assert.ok(out.reason.includes('stays blocked'), out.reason)
+  })
+  assert.equal(existsSync(firstContactPath(home)), false)
+})
+
+test('6h. a JSON 4xx body without deny/ask (or a verdict on a 5xx) is not a verdict', async () => {
+  for (const [code, body] of [[429, { decision: 'allow' }], [429, { error: 'rate_limited' }], [503, { decision: 'deny' }]]) {
+    const home = newHome()
+    await withStub(() => status(code, JSON.stringify(body)), async (gw) => {
+      const { out } = await decide(payload(), 'pre_tool_use', makeEnv(home, gw.base))
+      assert.equal(out.decision, 'allow', `${code} ${JSON.stringify(body)}`)
+    })
+    assert.equal(existsSync(firstContactPath(home)), false)
+  }
+})
+
+test('11. never connected but the call cannot be logged: unattended tiers blocked as today', async () => {
+  const home = newHome()
+  mkdirSync(join(home, '.acp', 'lapse.log'))
+  await withStub(dead, async (gw) => {
+    const { out, warn, deny } = await decide(payload(), 'pre_tool_use', makeEnv(home, gw.base))
+    assert.equal(deny, true)
+    assert.ok(out.reason.includes('stays blocked'), out.reason)
+    assert.equal(warn, undefined)
+  })
+})
+
+test('11b. never connected but ~/.acp is not writable: unattended tiers blocked, interactive gets the outage warning', async (t) => {
+  if (process.platform === 'win32' || process.getuid?.() === 0) { t.diagnostic('directory permissions not enforced here; covered by 11'); return }
+  const home = newHome()
+  const dir = join(home, '.acp')
+  writeFileSync(join(dir, 'lapse.log'), '')
+  chmodSync(join(dir, 'lapse.log'), 0o666)
+  chmodSync(dir, 0o555)
+  try {
+    await withStub(dead, async (gw) => {
+      const bg = await decide(payload(), 'pre_tool_use', makeEnv(home, gw.base))
+      assert.equal(bg.deny, true)
+      assert.ok(bg.out.reason.includes('stays blocked'), bg.out.reason)
+      const it = await decide(payload(), 'pre_tool_use', makeEnv(home, gw.base, { ACP_AGENT_TIER: 'interactive' }))
+      assert.equal(it.out.decision, 'allow')
+      assert.ok(it.warn.includes('UNGOVERNED'), it.warn)
+      assert.ok(!it.warn.includes("isn't protected yet"), it.warn)
+    })
+  } finally {
+    chmodSync(dir, 0o755)
+  }
   assert.equal(existsSync(firstContactPath(home)), false)
 })
 

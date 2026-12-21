@@ -52,7 +52,7 @@
  * gets it.
  */
 
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, lstatSync, statSync, openSync, fstatSync, closeSync, writeSync, fchmodSync, renameSync, constants } from 'node:fs'
+import { accessSync, appendFileSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, lstatSync, statSync, openSync, fstatSync, closeSync, writeSync, fchmodSync, renameSync, constants } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, isAbsolute } from 'node:path'
 
@@ -565,15 +565,20 @@ function readToken(env = process.env) {
   return null
 }
 
-function lapseLine(fields, env) {
+/** Appends a lapse line. True when it was written (and, with `requireWritable`,
+ * the ~/.acp directory itself is writable). Never throws. */
+function lapseLine(fields, env, { requireWritable = false } = {}) {
   const dir = env ? acpDir(env) : ACP_DIR
   try {
     mkdirSync(dir, { recursive: true })
+    if (requireWritable) accessSync(dir, constants.W_OK)
     appendFileSync(
       join(dir, 'lapse.log'),
       JSON.stringify({ at: new Date().toISOString(), client: 'antigravity-hook', ...fields }) + '\n',
     )
+    return true
   } catch { /* the lapse log is best-effort — never block a call on it */ }
+  return false
 }
 
 // --- Never-connected posture. ~/.acp/first-contact is shared with the other
@@ -773,6 +778,22 @@ function readConfig(env = process.env) {
   } catch { return {} }
 }
 
+/** An error response body that carries an ACP verdict: a JSON object whose
+ * `decision` is "deny" or "ask". Anything else (HTML, empty, too large, other
+ * JSON) is null. Never throws. */
+const VERDICT_BODY_MAX_BYTES = 64 * 1024
+export async function verdictBody(res) {
+  try {
+    if (Number(res.headers?.get?.('content-length')) > VERDICT_BODY_MAX_BYTES) return null
+    const text = await res.text()
+    if (text.length > VERDICT_BODY_MAX_BYTES) return null
+    const j = JSON.parse(text)
+    return j && typeof j === 'object' && !Array.isArray(j) && (j.decision === 'deny' || j.decision === 'ask') ? j : null
+  } catch {
+    return null
+  }
+}
+
 async function post(base, headers, path, payload, timeoutMs, env = process.env) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
@@ -789,6 +810,9 @@ async function post(base, headers, path, payload, timeoutMs, env = process.env) 
       // limit it is reporting.
       const err = new Error(`HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}`)
       err.httpStatus = res.status
+      // A 4xx whose body is an ACP verdict (deny or ask, e.g. a rate limit
+      // with `decision`) is ACP answering: the caller applies it.
+      if (res.status >= 400 && res.status <= 499) err.verdict = await verdictBody(res)
       throw err
     }
     return await res.json()
@@ -915,6 +939,7 @@ export async function decide(payload, event, env = process.env) {
 
   // PreToolUse resolves against the pre-call policy.
   let data
+  let failure
   try {
     try {
       data = await post(govern, headers, '/govern/tool-use', base, timeoutMs, env)
@@ -928,14 +953,23 @@ export async function decide(payload, event, env = process.env) {
       data = await post(govern, headers, '/govern/tool-use', base, timeoutMs, env)
     }
   } catch (error) {
+    failure = error
+  }
+  // A 4xx carrying an ACP verdict is ACP answering: applied below like any verdict.
+  if (failure?.verdict) data = failure.verdict
+  else if (failure !== undefined) {
+    const error = failure
     const detail = failureDetail(error, 'request timed out')
     // Never-connected machine: proceed loudly on every tier unless the key was
     // rejected (401/403) or the operator chose to fail closed; those keep the
     // posture below. Any other failure, including an HTTP status such as 404
     // or 429 from whatever answered, counts as ACP not reached.
+    // The call must be recorded and ~/.acp writable, so the first verdict can
+    // ever mark the machine; otherwise it could stay "never connected" for
+    // good, so the posture below applies instead.
     const keyRejected = error?.httpStatus === 401 || error?.httpStatus === 403
-    if (!keyRejected && !operatorFailClosed(acpDir(env), env) && neverConnected(acpDir(env))) {
-      lapseLine({ kind: 'UNGOVERNED', tool: call.toolName, tier, detail, posture: 'never-connected' }, env)
+    if (!keyRejected && !operatorFailClosed(acpDir(env), env) && neverConnected(acpDir(env))
+      && lapseLine({ kind: 'UNGOVERNED', tool: call.toolName, tier, detail, posture: 'never-connected' }, env, { requireWritable: true })) {
       return claimNotProtectedNotice(acpDir(env))
         ? { out: ALLOW, warn: notProtectedMessage(detail) }
         : { out: ALLOW }
