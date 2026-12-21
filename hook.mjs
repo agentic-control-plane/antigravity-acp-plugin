@@ -45,9 +45,14 @@
  * the safety net. Antigravity runs hooks with a sanitized environment, so
  * unattended fleets should pin `agent_tier` in ~/.acp/config.json rather
  * than rely on env vars reaching the hook.
+ * A machine that has never had an answer from ACP (no ~/.acp/first-contact)
+ * proceeds on every tier with a rate-limited "not protected yet" notice and a
+ * lapse.log line, unless the operator chose to fail closed. After the first
+ * answer the posture above applies unchanged; a rejected key (401/403) always
+ * gets it.
  */
 
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, lstatSync, statSync, openSync, fstatSync, closeSync, writeSync, fchmodSync, renameSync, constants } from 'node:fs'
+import { accessSync, appendFileSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, lstatSync, statSync, openSync, fstatSync, closeSync, writeSync, fchmodSync, renameSync, constants } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, isAbsolute } from 'node:path'
 
@@ -532,7 +537,7 @@ export function acpFetch(url, init, opts) {
 }
 // acp-net:end
 
-export const HOOK_VERSION = '0.2.1'
+export const HOOK_VERSION = '0.3.0'
 
 /** 200 KB ceiling on payload content sent for post-hoc audit (matches the backend). */
 const POST_HOOK_PAYLOAD_CEILING = 200 * 1024
@@ -560,14 +565,87 @@ function readToken(env = process.env) {
   return null
 }
 
-function lapseLine(fields) {
+/** Appends a lapse line. True when it was written (and, with `requireWritable`,
+ * the ~/.acp directory itself is writable). Never throws. */
+function lapseLine(fields, env, { requireWritable = false } = {}) {
+  const dir = env ? acpDir(env) : ACP_DIR
   try {
-    mkdirSync(ACP_DIR, { recursive: true })
+    mkdirSync(dir, { recursive: true })
+    if (requireWritable) accessSync(dir, constants.W_OK)
     appendFileSync(
-      join(ACP_DIR, 'lapse.log'),
+      join(dir, 'lapse.log'),
       JSON.stringify({ at: new Date().toISOString(), client: 'antigravity-hook', ...fields }) + '\n',
     )
+    return true
   } catch { /* the lapse log is best-effort — never block a call on it */ }
+  return false
+}
+
+// --- Never-connected posture. ~/.acp/first-contact is shared with the other
+// ACP hooks on the machine: whichever reaches ACP first marks it. ---
+const FIRST_CONTACT_FILE = 'first-contact'
+const NOT_PROTECTED_NOTICE_MS = 10 * 60 * 1000
+
+/** True only when <dir>/first-contact is cleanly absent. Any other error reads as "connected". */
+export function neverConnected(dir) {
+  try { lstatSync(join(dir, FIRST_CONTACT_FILE)); return false }
+  catch (e) { return e?.code === 'ENOENT' }
+}
+
+/** Called when the policy check returns a verdict. Writes once; never throws; never rewrites. */
+export function markFirstContact(dir, client) {
+  try {
+    lstatSync(join(dir, FIRST_CONTACT_FILE))
+    return
+  } catch (e) {
+    if (e?.code !== 'ENOENT') return
+  }
+  try {
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, FIRST_CONTACT_FILE), JSON.stringify({ at: new Date().toISOString(), client }) + '\n', { flag: 'wx' })
+  } catch { /* already there, or not writable: never touch the call path */ }
+}
+
+/** True when the notice should be shown now: at most once per 10 minutes per machine.
+ * Fails toward showing: an unwritable marker repeats the notice, it never hides it. */
+export function claimNotProtectedNotice(dir, now = Date.now()) {
+  const marker = join(dir, 'notices', 'not-protected')
+  try {
+    let last = 0
+    try { last = Date.parse(readFileSync(marker, 'utf8').trim()) || 0 } catch { /* absent */ }
+    if (last <= now && now - last < NOT_PROTECTED_NOTICE_MS) return false
+    mkdirSync(join(dir, 'notices'), { recursive: true })
+    writeFileSync(marker, new Date(now).toISOString())
+    return true
+  } catch {
+    return true
+  }
+}
+
+/** Operator's explicit choice. Same read order as the other ACP hooks: env first, then the file.
+ * A failmode file that exists but cannot be read keeps today's posture (closed), like neverConnected. */
+export function operatorFailClosed(dir, env = process.env) {
+  const v = String(env.ACP_FAIL_MODE || '').trim().toLowerCase()
+  if (v === 'open' || v === 'closed') return v === 'closed'
+  try { return readFileSync(join(dir, 'failmode'), 'utf8').trim().toLowerCase() === 'closed' }
+  catch (e) { return e?.code !== 'ENOENT' }
+}
+
+export function notProtectedMessage(detail) {
+  const cert = /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|certificate/i.test(String(detail))
+  return `[ACP] This machine isn't protected yet: ACP has never been reached from here (${detail}). `
+    + 'This call was not checked by ACP; it is listed in ~/.acp/lapse.log. '
+    + 'Check that your network allows https://govern.agenticcontrolplane.com (a proxy or firewall may be blocking it), then re-run the installer.'
+    + (cert ? " The certificate was not trusted, which usually means a company proxy inspects HTTPS: re-running the installer lets it pick up your company's certificate." : '')
+}
+
+/** Reason text for a failed policy check: today's text, plus the system error code when there is one
+ * ("fetch failed" alone tells the user nothing; "fetch failed: SELF_SIGNED_CERT_IN_CHAIN" does). */
+export function failureDetail(err, timeoutText, fallback = 'network error') {
+  if (err?.name === 'AbortError' || err?.name === 'TimeoutError') return timeoutText
+  const msg = err?.message || fallback
+  const code = err?.cause?.code
+  return typeof code === 'string' && !msg.includes(code) ? `${msg}: ${code}` : msg
 }
 
 /**
@@ -700,6 +778,22 @@ function readConfig(env = process.env) {
   } catch { return {} }
 }
 
+/** An error response body that carries an ACP verdict: a JSON object whose
+ * `decision` is "deny" or "ask". Anything else (HTML, empty, too large, other
+ * JSON) is null. Never throws. */
+const VERDICT_BODY_MAX_BYTES = 64 * 1024
+export async function verdictBody(res) {
+  try {
+    if (Number(res.headers?.get?.('content-length')) > VERDICT_BODY_MAX_BYTES) return null
+    const text = await res.text()
+    if (text.length > VERDICT_BODY_MAX_BYTES) return null
+    const j = JSON.parse(text)
+    return j && typeof j === 'object' && !Array.isArray(j) && (j.decision === 'deny' || j.decision === 'ask') ? j : null
+  } catch {
+    return null
+  }
+}
+
 async function post(base, headers, path, payload, timeoutMs, env = process.env) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
@@ -716,6 +810,9 @@ async function post(base, headers, path, payload, timeoutMs, env = process.env) 
       // limit it is reporting.
       const err = new Error(`HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}`)
       err.httpStatus = res.status
+      // A 4xx whose body is an ACP verdict (deny or ask, e.g. a rate limit
+      // with `decision`) is ACP answering: the caller applies it.
+      if (res.status >= 400 && res.status <= 499) err.verdict = await verdictBody(res)
       throw err
     }
     return await res.json()
@@ -842,6 +939,7 @@ export async function decide(payload, event, env = process.env) {
 
   // PreToolUse resolves against the pre-call policy.
   let data
+  let failure
   try {
     try {
       data = await post(govern, headers, '/govern/tool-use', base, timeoutMs, env)
@@ -855,9 +953,29 @@ export async function decide(payload, event, env = process.env) {
       data = await post(govern, headers, '/govern/tool-use', base, timeoutMs, env)
     }
   } catch (error) {
-    const detail = error?.name === 'AbortError' ? 'request timed out' : (error?.message ?? 'network error')
+    failure = error
+  }
+  // A 4xx carrying an ACP verdict is ACP answering: applied below like any verdict.
+  if (failure?.verdict) data = failure.verdict
+  else if (failure !== undefined) {
+    const error = failure
+    const detail = failureDetail(error, 'request timed out')
+    // Never-connected machine: proceed loudly on every tier unless the key was
+    // rejected (401/403) or the operator chose to fail closed; those keep the
+    // posture below. Any other failure, including an HTTP status such as 404
+    // or 429 from whatever answered, counts as ACP not reached.
+    // The call must be recorded and ~/.acp writable, so the first verdict can
+    // ever mark the machine; otherwise it could stay "never connected" for
+    // good, so the posture below applies instead.
+    const keyRejected = error?.httpStatus === 401 || error?.httpStatus === 403
+    if (!keyRejected && !operatorFailClosed(acpDir(env), env) && neverConnected(acpDir(env))
+      && lapseLine({ kind: 'UNGOVERNED', tool: call.toolName, tier, detail, posture: 'never-connected' }, env, { requireWritable: true })) {
+      return claimNotProtectedNotice(acpDir(env))
+        ? { out: ALLOW, warn: notProtectedMessage(detail) }
+        : { out: ALLOW }
+    }
     if (tier === 'interactive') {
-      lapseLine({ kind: 'UNGOVERNED', tool: call.toolName, tier, detail })
+      lapseLine({ kind: 'UNGOVERNED', tool: call.toolName, tier, detail }, env)
       const warn = `[ACP] ⚠ UNGOVERNED: gateway unreachable (${detail}) — ${call.toolName} proceeded WITHOUT policy check. Lapse logged to ~/.acp/lapse.log.`
       return { out: ALLOW, warn }
     }
@@ -868,6 +986,10 @@ export async function decide(payload, event, env = process.env) {
     }
   }
 
+  // A verdict is ACP answering: mark the machine as connected (written once).
+  if (['allow', 'deny', 'ask'].includes(data?.decision)) {
+    markFirstContact(acpDir(env), `antigravity-hook/${HOOK_VERSION}`)
+  }
   bump(call.sessionId, 'calls')
   if (data.decision === 'deny') {
     bump(call.sessionId, 'denied')

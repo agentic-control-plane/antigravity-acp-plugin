@@ -45,6 +45,12 @@ function makeEnv(extra = {}) {
   return { HOME: home, ACP_GOVERN_BASE: baseUrl, ...extra }
 }
 
+/** A machine that has reached ACP before: the outage posture applies. */
+function connected(env) {
+  writeFileSync(join(env.HOME, '.acp', 'first-contact'), '{"at":"2026-01-01T00:00:00.000Z","client":"test/0"}\n')
+  return env
+}
+
 function agyPayload(command, extra = {}) {
   return {
     conversationId: 'conv-123',
@@ -98,14 +104,14 @@ test('policy ask maps to native force_ask', async () => {
 })
 
 test('gateway unreachable: interactive fails OPEN and loud', async () => {
-  const env = makeEnv({ ACP_GOVERN_BASE: 'http://127.0.0.1:9', ACP_CHECK_TIMEOUT_MS: '300' })
+  const env = connected(makeEnv({ ACP_GOVERN_BASE: 'http://127.0.0.1:9', ACP_CHECK_TIMEOUT_MS: '300' }))
   const { out, warn } = await decide(agyPayload('npm test'), 'pre_tool_use', env)
   assert.equal(out.decision, 'allow')
   assert.match(warn, /UNGOVERNED/)
 })
 
 test('gateway unreachable: background tier fails CLOSED (env)', async () => {
-  const env = makeEnv({ ACP_GOVERN_BASE: 'http://127.0.0.1:9', ACP_CHECK_TIMEOUT_MS: '300', ACP_AGENT_TIER: 'background' })
+  const env = connected(makeEnv({ ACP_GOVERN_BASE: 'http://127.0.0.1:9', ACP_CHECK_TIMEOUT_MS: '300', ACP_AGENT_TIER: 'background' }))
   const { out, deny } = await decide(agyPayload('npm test'), 'pre_tool_use', env)
   assert.equal(deny, true)
   assert.equal(out.decision, 'deny')
@@ -113,7 +119,7 @@ test('gateway unreachable: background tier fails CLOSED (env)', async () => {
 })
 
 test('agent_tier from ~/.acp/config.json applies (sanitized-env path)', async () => {
-  const env = makeEnv({ ACP_GOVERN_BASE: 'http://127.0.0.1:9', ACP_CHECK_TIMEOUT_MS: '300' })
+  const env = connected(makeEnv({ ACP_GOVERN_BASE: 'http://127.0.0.1:9', ACP_CHECK_TIMEOUT_MS: '300' }))
   writeFileSync(join(env.HOME, '.acp', 'config.json'), JSON.stringify({ agent_tier: 'background' }))
   const { out } = await decide(agyPayload('npm test'), 'pre_tool_use', env)
   assert.equal(out.decision, 'deny')
