@@ -63,21 +63,16 @@ test('corpus declares antigravity notice + post-tool as supported', () => {
 const NATIVE_SHELL_TOOL = 'run_command'
 const CANONICAL_SHELL_TOOL = 'Bash' // hook.mjs: CANONICAL_TOOL.run_command === 'Bash'
 
-// Antigravity's native PostToolUse payload has NO field carrying a
-// successful command's stdout — hook.mjs's own header comment says so:
-// "PostToolUse carries toolCall + error but NOT the tool's output, so the
-// post-hoc call is an audit/completion record, not a content scan." The
-// `error` string is the ONLY field that reaches tool_output
-// (hook.mjs: `let outputStr = call.error || ''`). To drive the corpus's
-// output content through the plugin's real pipe at all, this adapter maps
-// corpus call.output -> native payload.error. This is a documented adapter
-// choice, not a plugin source change.
+// Antigravity's native PostToolUse payload carries the tool's text output in
+// `result` (App v2.38.0 / CLI v1.5.22 and later), so corpus call.output maps
+// there. The error-only payload of older versions is covered in
+// test/hook.test.mjs.
 function nativePostToolPayload(call) {
   return {
     conversationId: call.sessionId,
     workspacePaths: ['/tmp/acpconf-project'],
     toolCall: { name: NATIVE_SHELL_TOOL, args: { command: call.command } },
-    error: call.output,
+    result: call.output,
   }
 }
 

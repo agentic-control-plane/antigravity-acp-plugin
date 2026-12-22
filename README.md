@@ -6,7 +6,7 @@
 
 **Known limit:** `--dangerously-skip-permissions` bypasses Antigravity's hook layer entirely, so no hook, this one included, is consulted under that flag. If you run `agy` unattended with that flag, ACP checks nothing and logs nothing for those runs. Run without it if you want calls checked.
 
-Before any tool runs, ACP is consulted via `/govern/tool-use`; after it runs, an audit/completion record goes to `/govern/tool-output`. Session end emits a receipt with a review link.
+Before any tool runs, ACP is consulted via `/govern/tool-use`; after it runs, an audit/completion record, including the tool's text output where Antigravity provides it, goes to `/govern/tool-output`. Session end emits a receipt with a review link.
 
 ## Install
 
@@ -32,10 +32,10 @@ Credentials live at `~/.acp/credentials` (the installer provisions them; or past
 | Antigravity event | ACP call | Effect |
 |---|---|---|
 | `PreToolUse` (matcher `*`) | `POST /govern/tool-use` | `deny` blocks; `ask` is handed to Antigravity (below); `allow` proceeds |
-| `PostToolUse` | `POST /govern/tool-output` | Audit/completion record. The payload carries the call and error status, **not the tool's output**, so this is not a content scan |
+| `PostToolUse` | `POST /govern/tool-output` | Audit/completion record with the call, its error status and the tool's text output (first 200 KB), so ACP can scan it. It runs after the call, so it can flag output but not block or redact it. Antigravity App before v2.38.0 and CLI before v1.5.22 send **no tool output**; there this is not a content scan |
 | `Stop` | none | Session receipt in the scrollback with a console review link |
 
-**Tool-name mapping.** Antigravity's native names (`run_command`, `view_file`, `replace_file_content`, …) map to the canonical vocabulary before the policy check so content floors fire; the native name is preserved as `client_tool_name` in the audit record. Unknown and MCP tool names pass through.
+**Tool-name mapping.** Antigravity's native names (`run_command`, `read_file`, `write_file`, `edit_file`, and the older `view_file`, `write_to_file`, `replace_file_content`, …) map to the canonical vocabulary before the policy check so content floors fire; the native name is preserved as `client_tool_name` in the audit record. Unknown and MCP tool names pass through.
 
 ## The ask decision
 
@@ -43,7 +43,11 @@ An ACP `ask` is sent to Antigravity as **`force_ask`**, which is meant to show a
 
 ## Failure posture
 
-Antigravity's hook core is **fail-closed**: a crashed, timed-out, or non-zero-exiting hook blocks the tool call. This hook therefore always answers in JSON with exit 0, including in its own crash handling, and carries its own posture for gateway trouble:
+Antigravity's documentation says user and workspace hooks **fail open**: if a hook crashes or times out, the failure is logged and the tool call runs anyway. (Hooks an enterprise administrator marks as organization-required stay fail-closed, and agy 1.1.21 blocked the call.) This hook therefore always answers in JSON with exit 0, including in its own crash handling, where interactive sessions proceed with a warning and unattended tiers are blocked.
+
+**Known limit:** a hook that cannot start at all, for example because `node` is missing or not on the `PATH` Antigravity uses, cannot answer. On versions that fail open, those calls run unchecked and ACP has no record of them.
+
+For gateway trouble the hook carries its own posture:
 
 - **Interactive sessions**: if the gateway is unreachable, it fails **open**, loudly: `[ACP] ⚠ UNGOVERNED` on stderr and a durable line in `~/.acp/lapse.log`. The session keeps running. On a machine that has never reached ACP (see below), the warning is the "not protected yet" notice instead, shown at most once every 10 minutes; every unchecked call still gets its `lapse.log` line.
 - **Unattended tiers**: fail **closed**. With nobody watching, a call that can't be checked is blocked. The exception is a machine that has never reached ACP (no `~/.acp/first-contact`): there every tier proceeds with a "not protected yet" notice and a `lapse.log` line, unless `ACP_FAIL_MODE=closed` or `~/.acp/failmode` says `closed`, or `~/.acp` can't be written. A rejected key (HTTP 401/403) is not covered by this exception and keeps the fail-closed posture. A 4xx response whose body is an ACP verdict (`decision` deny or ask, such as a rate limit) is ACP answering: it is applied like any verdict and marks the machine as connected. Ephemeral unattended machines (CI runners, fresh containers) start without `first-contact` every time, so provision `~/.acp/failmode` containing `closed` there to keep them fail-closed from the first call.
@@ -75,7 +79,7 @@ Live-verified end to end (agy 1.1.21, 2026-08-26): the hook fires in real turns 
 node --test test/*.test.mjs
 ~~~
 
-47 offline tests (15 in `hook.test.mjs`, 6 in `conformance.test.mjs`, 6 in `native-ask.test.mjs`, 12 in `acp-net.test.mjs`, 8 in `proxy-tunnel.test.mjs`) against a mock gateway: payload parsing, canonical mapping, deny/force_ask/allow, both fail postures, config-file tier resolution, retry discipline, PostToolUse noise filtering, receipts. The network tests run against a local CONNECT proxy and TLS stub, using a throwaway localhost certificate made with `openssl` at run time; they are skipped when `openssl` is not installed.
+53 offline tests (21 in `hook.test.mjs`, 6 in `conformance.test.mjs`, 6 in `native-ask.test.mjs`, 12 in `acp-net.test.mjs`, 8 in `proxy-tunnel.test.mjs`) against a mock gateway: payload parsing, canonical mapping, deny/force_ask/allow, both fail postures, config-file tier resolution, retry discipline, PostToolUse noise filtering, receipts. The network tests run against a local CONNECT proxy and TLS stub, using a throwaway localhost certificate made with `openssl` at run time; they are skipped when `openssl` is not installed.
 
 ## Proxies and company certificates
 
