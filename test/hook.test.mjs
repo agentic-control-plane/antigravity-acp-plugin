@@ -86,6 +86,23 @@ test('run_command arg-key spellings normalize to {command}', async () => {
 test('file tools map to canonical; unknown and MCP names pass through', async () => {
   await decide(agyPayload('x', { toolCall: { name: 'view_file', args: { AbsolutePath: '/etc/hosts' } } }), 'pre_tool_use', makeEnv())
   assert.equal(seen.at(-1).payload.tool_name, 'Read')
+  // Current names and documented args; the native name and args ride along unchanged.
+  for (const [name, args, canonical] of [
+    ['read_file', { Path: '/etc/hosts' }, 'Read'],
+    ['write_file', { Path: '/tmp/a.txt', Content: 'hi' }, 'Write'],
+    ['edit_file', { Path: '/tmp/a.txt', Target: 'hi', Replacement: 'bye' }, 'Edit'],
+  ]) {
+    await decide(agyPayload('x', { toolCall: { name, args } }), 'pre_tool_use', makeEnv())
+    const sent = seen.at(-1).payload
+    assert.equal(sent.tool_name, canonical)
+    assert.equal(sent.client_tool_name, name)
+    assert.deepEqual(sent.tool_input, args)
+  }
+  // Retired names keep mapping for older Antigravity versions.
+  for (const [name, canonical] of [['write_to_file', 'Write'], ['replace_file_content', 'Edit'], ['multi_replace_file_content', 'Edit']]) {
+    await decide(agyPayload('x', { toolCall: { name, args: {} } }), 'pre_tool_use', makeEnv())
+    assert.equal(seen.at(-1).payload.tool_name, canonical)
+  }
   await decide(agyPayload('x', { toolCall: { name: 'some_mcp_server_tool', args: {} } }), 'pre_tool_use', makeEnv())
   assert.equal(seen.at(-1).payload.tool_name, 'some_mcp_server_tool')
 })

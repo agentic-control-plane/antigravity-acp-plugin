@@ -35,7 +35,7 @@ Credentials live at `~/.acp/credentials` (the installer provisions them; or past
 | `PostToolUse` | `POST /govern/tool-output` | Audit/completion record. The payload carries the call and error status, **not the tool's output**, so this is not a content scan |
 | `Stop` | none | Session receipt in the scrollback with a console review link |
 
-**Tool-name mapping.** Antigravity's native names (`run_command`, `view_file`, `replace_file_content`, …) map to the canonical vocabulary before the policy check so content floors fire; the native name is preserved as `client_tool_name` in the audit record. Unknown and MCP tool names pass through.
+**Tool-name mapping.** Antigravity's native names (`run_command`, `read_file`, `edit_file`, …, and the older `view_file`, `replace_file_content`, …) map to the canonical vocabulary before the policy check so content floors fire; the native name is preserved as `client_tool_name` in the audit record. Unknown and MCP tool names pass through.
 
 ## The ask decision
 
@@ -43,7 +43,7 @@ An ACP `ask` is sent to Antigravity as **`force_ask`**, which is meant to show a
 
 ## Failure posture
 
-Antigravity's hook core is **fail-closed**: a crashed, timed-out, or non-zero-exiting hook blocks the tool call. This hook therefore always answers in JSON with exit 0, including in its own crash handling, and carries its own posture for gateway trouble:
+Per its current docs, Antigravity **fails open** for user-installed hooks like this one: if the hook crashes, times out, or exits non-zero, the failure is logged and the tool call runs unchecked. Only admin-required `PreToolUse` hooks stay fail-closed. Older versions blocked the call instead. This hook therefore always answers in JSON with exit 0, including in its own crash handling, and carries its own posture for gateway trouble:
 
 - **Interactive sessions**: if the gateway is unreachable, it fails **open**, loudly: `[ACP] ⚠ UNGOVERNED` on stderr and a durable line in `~/.acp/lapse.log`. The session keeps running. On a machine that has never reached ACP (see below), the warning is the "not protected yet" notice instead, shown at most once every 10 minutes; every unchecked call still gets its `lapse.log` line.
 - **Unattended tiers**: fail **closed**. With nobody watching, a call that can't be checked is blocked. The exception is a machine that has never reached ACP (no `~/.acp/first-contact`): there every tier proceeds with a "not protected yet" notice and a `lapse.log` line, unless `ACP_FAIL_MODE=closed` or `~/.acp/failmode` says `closed`, or `~/.acp` can't be written. A rejected key (HTTP 401/403) is not covered by this exception and keeps the fail-closed posture. A 4xx response whose body is an ACP verdict (`decision` deny or ask, such as a rate limit) is ACP answering: it is applied like any verdict and marks the machine as connected. Ephemeral unattended machines (CI runners, fresh containers) start without `first-contact` every time, so provision `~/.acp/failmode` containing `closed` there to keep them fail-closed from the first call.
