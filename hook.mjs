@@ -18,10 +18,12 @@
  *     `permissionOverrides`). Unknown values are an "unknown pre-tool hook
  *     decision" error; empty decisions are tolerated (changelog 1.1.x).
  *   - There is NO exit-code deny channel. A failing hook (crash, timeout,
- *     non-zero exit) is an error path — "pre-tool hook failed" — and blocks
- *     the call (fail-closed by the harness). This hook therefore ALWAYS
- *     exits 0 and encodes every outcome, including its own crash handling,
- *     as JSON on stdout.
+ *     non-zero exit) is an error path, never a decision. Current docs
+ *     (2026-12-24): the failure is logged and ignored, so the call runs; only
+ *     admin-required PreToolUse hooks stay fail-closed. Older builds blocked
+ *     the call ("pre-tool hook failed"). This hook therefore ALWAYS exits 0
+ *     and encodes every outcome, including its own crash handling, as JSON
+ *     on stdout.
  *   - Stop parses `decision`: "continue" re-enters the loop; anything else
  *     allows the stop. We emit {"decision":"stop"} — a receipt must never
  *     hold an agent hostage.
@@ -537,14 +539,14 @@ export function acpFetch(url, init, opts) {
 }
 // acp-net:end
 
-export const HOOK_VERSION = '0.3.0'
+export const HOOK_VERSION = '0.3.1'
 
 /** 200 KB ceiling on payload content sent for post-hoc audit (matches the backend). */
 const POST_HOOK_PAYLOAD_CEILING = 200 * 1024
 
 /** Hook decision budget: control-plane calls answer fast or get out of the way.
  * Keep well under the registered hook timeout (30s in hooks/acp.json) so our
- * fail posture decides the outcome, not the harness's fail-closed error path. */
+ * fail posture decides the outcome, not the harness's error path. */
 const CHECK_TIMEOUT_MS = 4000
 
 const ACP_DIR = join(homedir(), '.acp')
@@ -688,10 +690,15 @@ export function resolveAttended(env = process.env, config = {}) {
  */
 const CANONICAL_TOOL = {
   run_command: 'Bash',
+  read_file: 'Read',
+  write_file: 'Write',
+  edit_file: 'Edit',
+  // Retired file-tool names, still sent by older Antigravity versions.
   view_file: 'Read',
   write_to_file: 'Write',
   replace_file_content: 'Edit',
   multi_replace_file_content: 'Edit',
+
   grep_search: 'Grep',
   find_by_name: 'Glob',
   list_dir: 'Glob',
@@ -1015,16 +1022,18 @@ export async function runHook(eventArg) {
   try {
     result = await decide(payload, eventArg)
   } catch (error) {
-    // The harness treats a failing hook as fail-closed — a crash here would
-    // block the call AND leave no record of why. Answer with an explicit
-    // allow plus a loud trace instead of letting the error path decide.
+    // A crash here would leave the outcome to the harness: current versions
+    // run the call, older ones block it, and ACP has no record of why either
+    // way. Answer with an explicit allow plus a loud trace instead of letting
+    // the error path decide.
     lapseLine({ kind: 'HOOK_ERROR', detail: error?.message })
     result = { out: ALLOW, warn: `[ACP] hook error (${error?.message ?? 'unknown'}) — call proceeded WITHOUT policy check` }
   }
   if (result.warn) process.stderr.write(result.warn + '\n')
   process.stdout.write(JSON.stringify(result.out) + '\n')
-  // ALWAYS exit 0: Antigravity treats any non-zero exit as a hook failure
-  // and blocks the call. Decisions travel in JSON only.
+  // ALWAYS exit 0: Antigravity treats any non-zero exit as a hook failure,
+  // which drops our decision (current versions) or blocks the call (older
+  // ones). Decisions travel in JSON only.
 }
 
 // Only run the CLI when invoked directly — tests import decide() without I/O.
