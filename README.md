@@ -11,10 +11,14 @@ Before any tool runs, ACP is consulted via `/govern/tool-use`; after it runs, an
 ## Install
 
 ~~~bash
-curl -fsSL https://agenticcontrolplane.com/install.sh | bash
+curl -fsSL https://agenticcontrolplane.com/install.sh | bash -s -- --only=agy
 ~~~
 
-The installer detects Antigravity, places the hook at `~/.acp/hooks/antigravity/hook.mjs`, and **merges** the registration into `~/.gemini/config/hooks.json` under its own `acp` key. The file is shared by the CLI, IDE and app, so it is never overwritten. Manual install:
+The installer detects Antigravity, places the hook at `~/.acp/hooks/antigravity/hook.mjs`, and **merges** the registration into `~/.gemini/config/hooks.json` under its own `acp` key. The CLI, IDE and app share this file.
+
+**Verify it:** Start Antigravity without `--dangerously-skip-permissions`. Check `/hooks`, then ask the agent to run `pwd` using `run_command`. Look for the decision in [Activity → Calls](https://cloud.agenticcontrolplane.com/activity). That entry shows the hook ran.
+
+### Manual install
 
 ~~~bash
 mkdir -p ~/.acp/hooks/antigravity ~/.gemini/config
