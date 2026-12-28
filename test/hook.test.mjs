@@ -4,6 +4,8 @@ import { createServer } from 'node:http'
 import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 
 import { decide, buildReceiptMessage } from '../hook.mjs'
 
@@ -29,6 +31,7 @@ before(async () => {
       if (cmd.includes('rm -rf')) return res.end(JSON.stringify({ decision: 'deny', reason: 'hardline floor' }))
       if (cmd.includes('git push')) return res.end(JSON.stringify({ decision: 'ask', reason: 'outward-facing' }))
       if (cmd.includes('boom-500')) { res.statusCode = 500; return res.end('{}') }
+      if (cmd.includes('null-verdict')) return res.end('null') // makes decide() throw
       return res.end(JSON.stringify({ decision: 'allow' }))
     })
   })
@@ -88,6 +91,21 @@ test('file tools map to canonical; unknown and MCP names pass through', async ()
   assert.equal(seen.at(-1).payload.tool_name, 'Read')
   await decide(agyPayload('x', { toolCall: { name: 'some_mcp_server_tool', args: {} } }), 'pre_tool_use', makeEnv())
   assert.equal(seen.at(-1).payload.tool_name, 'some_mcp_server_tool')
+})
+
+test('current file-tool names map to canonical, with Path as file_path', async () => {
+  const cases = [
+    ['read_file', 'Read', { Path: '/tmp/project/.env' }],
+    ['write_file', 'Write', { Path: '/tmp/project/a.txt', Content: 'hi' }],
+    ['edit_file', 'Edit', { Path: '/tmp/project/a.txt', Target: 'hi', Replacement: 'bye' }],
+  ]
+  for (const [name, canonical, args] of cases) {
+    await decide(agyPayload('x', { toolCall: { name, args } }), 'pre_tool_use', makeEnv())
+    const { payload } = seen.at(-1)
+    assert.equal(payload.tool_name, canonical)
+    assert.equal(payload.client_tool_name, name)
+    assert.deepEqual(payload.tool_input, { ...args, file_path: args.Path })
+  }
 })
 
 test('policy deny emits decision:"deny" with reason — no exit-code channel', async () => {
@@ -161,6 +179,58 @@ test('PostToolUse pass emits nothing', async () => {
   const { out, warn } = await decide(agyPayload('echo hi'), 'post_tool_use', makeEnv())
   assert.deepEqual(out, {})
   assert.equal(warn, undefined)
+})
+
+test('PostToolUse forwards result as tool_output', async () => {
+  await decide(agyPayload('echo hi', { result: 'hi\n' }), 'post_tool_use', makeEnv())
+  const { payload } = seen.at(-1)
+  assert.equal(payload.tool_output, 'hi\n')
+  assert.equal(payload.tool_errored, false)
+})
+
+test('PostToolUse with error and result sends both; the ceiling keeps the error', async () => {
+  await decide(agyPayload('x', { error: 'exit 1', result: 'partial' }), 'post_tool_use', makeEnv())
+  assert.equal(seen.at(-1).payload.tool_output, 'exit 1\npartial')
+  assert.equal(seen.at(-1).payload.tool_errored, true)
+  await decide(agyPayload('x', { error: 'exit 1', result: 'a'.repeat(300 * 1024) }), 'post_tool_use', makeEnv())
+  const { tool_output: capped } = seen.at(-1).payload
+  assert.equal(capped.length, 200 * 1024)
+  assert.ok(capped.startsWith('exit 1\n'))
+})
+
+/** Spawns the real entry point, whose crash handler decide() alone never reaches. */
+function runCli(event, payload, env) {
+  return new Promise((resolve, reject) => {
+    const hook = fileURLToPath(new URL('../hook.mjs', import.meta.url))
+    const child = spawn(process.execPath, [hook, event], { env: { PATH: process.env.PATH, ...env } })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', (d) => { stdout += d })
+    child.stderr.on('data', (d) => { stderr += d })
+    child.on('error', reject)
+    child.on('close', (code) => resolve({ code, stdout, stderr }))
+    child.stdin.end(JSON.stringify(payload))
+  })
+}
+
+test('hook crash: unattended tier answers deny with exit 0', async () => {
+  const env = makeEnv()
+  writeFileSync(join(env.HOME, '.acp', 'config.json'), JSON.stringify({ agent_tier: 'background' }))
+  const { code, stdout, stderr } = await runCli('pre_tool_use', agyPayload('null-verdict'), env)
+  assert.equal(code, 0)
+  const out = JSON.parse(stdout)
+  assert.equal(out.decision, 'deny')
+  assert.match(out.reason, /Hook error .*background tier stays blocked/)
+  assert.match(stderr, /Hook error/)
+})
+
+test('hook crash: interactive proceeds loudly, even when config.json is the cause', async () => {
+  const env = makeEnv()
+  writeFileSync(join(env.HOME, '.acp', 'config.json'), 'null')
+  const { code, stdout, stderr } = await runCli('pre_tool_use', agyPayload('npm test'), env)
+  assert.equal(code, 0)
+  assert.equal(JSON.parse(stdout).decision, 'allow')
+  assert.match(stderr, /hook error .*WITHOUT policy check/)
 })
 
 test('Stop answers {"decision":"stop"} — never "continue"', async () => {
