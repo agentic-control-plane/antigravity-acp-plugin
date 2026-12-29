@@ -17,11 +17,12 @@
  *     "force_ask" | "deny_unless_prior_grant" (+ optional `reason`,
  *     `permissionOverrides`). Unknown values are an "unknown pre-tool hook
  *     decision" error; empty decisions are tolerated (changelog 1.1.x).
- *   - There is NO exit-code deny channel. A failing hook (crash, timeout,
- *     non-zero exit) is an error path — "pre-tool hook failed" — and blocks
- *     the call (fail-closed by the harness). This hook therefore ALWAYS
- *     exits 0 and encodes every outcome, including its own crash handling,
- *     as JSON on stdout.
+ *   - There is NO exit-code deny channel. The docs (2026-12-28) say a failing
+ *     user or workspace hook (crash, timeout, non-zero exit) is logged and
+ *     ignored, so the call RUNS; only organization-required PreToolUse hooks
+ *     fail closed. Earlier builds blocked the call instead. This hook
+ *     therefore ALWAYS exits 0 and encodes every outcome, including its own
+ *     crash handling, as JSON on stdout.
  *   - Stop parses `decision`: "continue" re-enters the loop; anything else
  *     allows the stop. We emit {"decision":"stop"} — a receipt must never
  *     hold an agent hostage.
@@ -34,10 +35,10 @@
  * Antigravity soft-denies unobtainable approvals itself — the empty chair
  * resolves to deny natively, with a stderr notice.
  *
- * PostToolUse carries `toolCall` + `error` but NOT the tool's output, so the
- * post-hoc call is an audit/completion record, not a content scan. (The
- * transcript file named in the payload has the full exchange; reading it
- * from the hook is a possible future enhancement.)
+ * PostToolUse carries `toolCall`, `error` and, per the current docs, `result`
+ * (the tool's text output). Both strings go to the post-hoc call for scanning
+ * and audit. Older builds send no `result`; there the call is an
+ * audit/completion record only.
  *
  * Unreachability posture (never-brick): interactive
  * sessions fail OPEN with a loud UNGOVERNED warning and a ~/.acp/lapse.log
@@ -537,14 +538,14 @@ export function acpFetch(url, init, opts) {
 }
 // acp-net:end
 
-export const HOOK_VERSION = '0.3.0'
+export const HOOK_VERSION = '0.4.0'
 
 /** 200 KB ceiling on payload content sent for post-hoc audit (matches the backend). */
 const POST_HOOK_PAYLOAD_CEILING = 200 * 1024
 
 /** Hook decision budget: control-plane calls answer fast or get out of the way.
  * Keep well under the registered hook timeout (30s in hooks/acp.json) so our
- * fail posture decides the outcome, not the harness's fail-closed error path. */
+ * fail posture decides the outcome: on a timeout the harness runs the call. */
 const CHECK_TIMEOUT_MS = 4000
 
 const ACP_DIR = join(homedir(), '.acp')
@@ -688,6 +689,10 @@ export function resolveAttended(env = process.env, config = {}) {
  */
 const CANONICAL_TOOL = {
   run_command: 'Bash',
+  read_file: 'Read',
+  write_file: 'Write',
+  edit_file: 'Edit',
+  // Retired names, still sent by older builds.
   view_file: 'Read',
   write_to_file: 'Write',
   replace_file_content: 'Edit',
@@ -704,12 +709,18 @@ const CANONICAL_TOOL = {
  * Normalize run_command argument spellings to the canonical {command} shape
  * the floors expect. The exact arg key in agy's payload is unverified until
  * the live e2e — every plausible spelling maps, and the original args are
- * always preserved alongside.
+ * always preserved alongside. The file tools' `Path` maps to {file_path}, the
+ * key the gateway's path rules (.env, credentials, ...) read.
  */
+const PATH_ARG_TOOLS = new Set(['read_file', 'write_file', 'edit_file'])
 function canonicalInput(nativeName, args) {
   if (nativeName === 'run_command' && args && typeof args === 'object' && !args.command) {
     const cmd = args.CommandLine ?? args.commandLine ?? args.cmd ?? args.Command
     if (typeof cmd === 'string') return { ...args, command: cmd }
+  }
+  // `Path` is what the tool acts on, so it replaces any `file_path` sent beside it.
+  if (PATH_ARG_TOOLS.has(nativeName) && typeof args?.Path === 'string') {
+    return { ...args, file_path: args.Path }
   }
   return args ?? {}
 }
@@ -735,6 +746,7 @@ function normalize(payload, event) {
     toolName: toolCall?.name ?? 'unknown',
     toolArgs: toolCall?.args ?? {},
     error: typeof payload?.error === 'string' ? payload.error : '',
+    result: typeof payload?.result === 'string' ? payload.result : '',
     sessionId: payload?.conversationId,
     cwd: Array.isArray(payload?.workspacePaths) ? payload.workspacePaths[0] : undefined,
     modelName: payload?.modelName,
@@ -908,11 +920,12 @@ export async function decide(payload, event, env = process.env) {
   }
 
   if (call.event === 'PostToolUse') {
-    // No tool output in the payload — this is an audit/completion record
-    // (success or the error string), not a content scan.
-    let outputStr = call.error || ''
+    // The error goes first so the ceiling can never cut it off. Builds that
+    // send no `result` leave just the error string, or nothing.
+    let outputStr = [call.error, call.result].filter(Boolean).join('\n')
     if (Buffer.byteLength(outputStr, 'utf8') > POST_HOOK_PAYLOAD_CEILING) {
-      outputStr = outputStr.slice(0, POST_HOOK_PAYLOAD_CEILING)
+      // Cut by bytes, dropping a character split by the cut.
+      outputStr = Buffer.from(outputStr, 'utf8').subarray(0, POST_HOOK_PAYLOAD_CEILING).toString('utf8').replace(/\uFFFD$/, '')
     }
     let data
     try {
@@ -1007,6 +1020,8 @@ export async function decide(payload, event, env = process.env) {
 
 export async function runHook(eventArg) {
   let raw = ''
+  // Tool output can span many chunks: decode across them, not one by one.
+  process.stdin.setEncoding('utf8')
   for await (const chunk of process.stdin) raw += chunk
   let payload = {}
   try { payload = JSON.parse(raw) } catch { /* empty or non-JSON stdin — still answer */ }
@@ -1015,16 +1030,32 @@ export async function runHook(eventArg) {
   try {
     result = await decide(payload, eventArg)
   } catch (error) {
-    // The harness treats a failing hook as fail-closed — a crash here would
-    // block the call AND leave no record of why. Answer with an explicit
-    // allow plus a loud trace instead of letting the error path decide.
+    // The harness ignores a failing hook and runs the call, so a crash must
+    // carry our own posture: interactive proceeds with a loud trace,
+    // unattended tiers get an explicit deny. A machine that has never reached
+    // ACP proceeds on every tier unless the operator chose to fail closed.
+    // Only PreToolUse can block; the other events answer in their own shape.
     lapseLine({ kind: 'HOOK_ERROR', detail: error?.message })
-    result = { out: ALLOW, warn: `[ACP] hook error (${error?.message ?? 'unknown'}) — call proceeded WITHOUT policy check` }
+    const detail = error?.message ?? 'unknown'
+    // readConfig can return null (a config.json holding `null`), which may be the crash itself.
+    const { tier } = resolveAttended(process.env, readConfig() ?? {})
+    const event = canonEvent(eventArg)
+    const dir = acpDir(process.env)
+    if (event === 'Stop') {
+      result = { out: ALLOW_STOP, warn: `[ACP] hook error (${detail}) — no session receipt` }
+    } else if (event === 'PostToolUse') {
+      result = { out: {}, warn: `[ACP] hook error (${detail}) — the call's audit record may be missing` }
+    } else if (tier === 'interactive' || (neverConnected(dir) && !operatorFailClosed(dir, process.env))) {
+      result = { out: ALLOW, warn: `[ACP] hook error (${detail}) — call proceeded WITHOUT policy check` }
+    } else {
+      const reason = `[ACP] Hook error (${detail}) — ${tier} tier stays blocked when policy can't be consulted (fail-closed for unattended agents; interactive sessions fail open).`
+      result = { out: encodeDeny(reason), warn: reason }
+    }
   }
   if (result.warn) process.stderr.write(result.warn + '\n')
   process.stdout.write(JSON.stringify(result.out) + '\n')
   // ALWAYS exit 0: Antigravity treats any non-zero exit as a hook failure
-  // and blocks the call. Decisions travel in JSON only.
+  // and ignores the output, a deny included. Decisions travel in JSON only.
 }
 
 // Only run the CLI when invoked directly — tests import decide() without I/O.

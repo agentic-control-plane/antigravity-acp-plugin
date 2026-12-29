@@ -6,7 +6,7 @@
 
 **Known limit:** `--dangerously-skip-permissions` bypasses Antigravity's hook layer entirely, so no hook, this one included, is consulted under that flag. If you run `agy` unattended with that flag, ACP checks nothing and logs nothing for those runs. Run without it if you want calls checked.
 
-Before any tool runs, ACP is consulted via `/govern/tool-use`; after it runs, an audit/completion record goes to `/govern/tool-output`. Session end emits a receipt with a review link.
+Before any tool runs, ACP is consulted via `/govern/tool-use`; after it runs, the tool's text output and error status go to `/govern/tool-output`. Session end emits a receipt with a review link.
 
 ## Install
 
@@ -36,10 +36,10 @@ Credentials live at `~/.acp/credentials` (the installer provisions them; or past
 | Antigravity event | ACP call | Effect |
 |---|---|---|
 | `PreToolUse` (matcher `*`) | `POST /govern/tool-use` | `deny` blocks; `ask` is handed to Antigravity (below); `allow` proceeds |
-| `PostToolUse` | `POST /govern/tool-output` | Audit/completion record. The payload carries the call and error status, **not the tool's output**, so this is not a content scan |
+| `PostToolUse` | `POST /govern/tool-output` | Audit record and after-the-fact content scan. **The tool's text output (`result`) is sent to ACP**, with any error, capped at 200 KB. This is on by default and includes the contents of files the agent reads. A flagged output is reported on stderr, not redacted. Older Antigravity builds send no `result`; there only the call and error status are recorded |
 | `Stop` | none | Session receipt in the scrollback with a console review link |
 
-**Tool-name mapping.** Antigravity's native names (`run_command`, `view_file`, `replace_file_content`, …) map to the canonical vocabulary before the policy check so content floors fire; the native name is preserved as `client_tool_name` in the audit record. Unknown and MCP tool names pass through.
+**Tool-name mapping.** Antigravity's native names (`run_command`, `read_file`, `write_file`, `edit_file`, …, plus the retired `view_file`, `write_to_file` and `replace_file_content` from older builds) map to the canonical vocabulary before the policy check so content floors fire; the native name is preserved as `client_tool_name` in the audit record. Unknown and MCP tool names pass through.
 
 ## The ask decision
 
@@ -47,7 +47,7 @@ An ACP `ask` is sent to Antigravity as **`force_ask`**, which is meant to show a
 
 ## Failure posture
 
-Antigravity's hook core is **fail-closed**: a crashed, timed-out, or non-zero-exiting hook blocks the tool call. This hook therefore always answers in JSON with exit 0, including in its own crash handling, and carries its own posture for gateway trouble:
+Antigravity documents user and workspace hooks as **fail-open**: a crashed, timed-out, or non-zero-exiting hook is logged and ignored, and the tool call runs. (Only `PreToolUse` hooks required by an organization's administrators fail closed.) If this hook can't start at all, for example because `node` is missing, calls run unchecked. Once running, it always answers in JSON with exit 0 and carries its own posture for gateway trouble. An internal hook error before a tool call follows the same split: interactive sessions proceed with a warning, unattended tiers are blocked. On a machine that has never reached ACP, every tier proceeds with a warning unless fail-closed was chosen (`ACP_FAIL_MODE=closed` or `~/.acp/failmode`).
 
 - **Interactive sessions**: if the gateway is unreachable, it fails **open**, loudly: `[ACP] ⚠ UNGOVERNED` on stderr and a durable line in `~/.acp/lapse.log`. The session keeps running. On a machine that has never reached ACP (see below), the warning is the "not protected yet" notice instead, shown at most once every 10 minutes; every unchecked call still gets its `lapse.log` line.
 - **Unattended tiers**: fail **closed**. With nobody watching, a call that can't be checked is blocked. The exception is a machine that has never reached ACP (no `~/.acp/first-contact`): there every tier proceeds with a "not protected yet" notice and a `lapse.log` line, unless `ACP_FAIL_MODE=closed` or `~/.acp/failmode` says `closed`, or `~/.acp` can't be written. A rejected key (HTTP 401/403) is not covered by this exception and keeps the fail-closed posture. A 4xx response whose body is an ACP verdict (`decision` deny or ask, such as a rate limit) is ACP answering: it is applied like any verdict and marks the machine as connected. Ephemeral unattended machines (CI runners, fresh containers) start without `first-contact` every time, so provision `~/.acp/failmode` containing `closed` there to keep them fail-closed from the first call.
@@ -71,7 +71,7 @@ An install with no tier set runs as interactive but reports its attended source 
 
 ## Verified vs. pending
 
-Live-verified end to end (agy 1.1.21, 2026-08-26): the hook fires in real turns **before** the native permission layer; `run_command`'s arg key is **`CommandLine`** (normalized to the canonical `{command}` shape, and the production hardline floor denied `rm -rf /` under the native tool name); headless soft-deny and session receipts behave as documented. The `--dangerously-skip-permissions` limit above was verified by A/B. Still pending: `force_ask` rendering in the interactive TUI (offline-verified against the documented contract).
+Live-verified end to end (agy 1.1.21, 2026-08-26): the hook fires in real turns **before** the native permission layer; `run_command`'s arg key is **`CommandLine`** (normalized to the canonical `{command}` shape, and the production hardline floor denied `rm -rf /` under the native tool name); headless soft-deny and session receipts behave as documented. The `--dangerously-skip-permissions` limit above was verified by A/B. Still pending: `force_ask` rendering in the interactive TUI (offline-verified against the documented contract). Also pending, taken from the docs as of 2026-12-28 and not yet checked on a live build: the `read_file`/`write_file`/`edit_file` names and their `Path` argument, the `PostToolUse` `result` field, and the fail-open behavior.
 
 ## Tests
 
@@ -79,7 +79,7 @@ Live-verified end to end (agy 1.1.21, 2026-08-26): the hook fires in real turns 
 node --test test/*.test.mjs
 ~~~
 
-47 offline tests (15 in `hook.test.mjs`, 6 in `conformance.test.mjs`, 6 in `native-ask.test.mjs`, 12 in `acp-net.test.mjs`, 8 in `proxy-tunnel.test.mjs`) against a mock gateway: payload parsing, canonical mapping, deny/force_ask/allow, both fail postures, config-file tier resolution, retry discipline, PostToolUse noise filtering, receipts. The network tests run against a local CONNECT proxy and TLS stub, using a throwaway localhost certificate made with `openssl` at run time; they are skipped when `openssl` is not installed.
+110 offline tests against a mock gateway: payload parsing, canonical mapping, deny/force_ask/allow, both fail postures, crash handling, config-file tier resolution, retry discipline, PostToolUse noise filtering, receipts. The network tests run against a local CONNECT proxy and TLS stub, using a throwaway localhost certificate made with `openssl` at run time; they are skipped when `openssl` is not installed.
 
 ## Proxies and company certificates
 
