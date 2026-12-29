@@ -538,7 +538,7 @@ export function acpFetch(url, init, opts) {
 }
 // acp-net:end
 
-export const HOOK_VERSION = '0.3.0'
+export const HOOK_VERSION = '0.4.0'
 
 /** 200 KB ceiling on payload content sent for post-hoc audit (matches the backend). */
 const POST_HOOK_PAYLOAD_CEILING = 200 * 1024
@@ -718,7 +718,8 @@ function canonicalInput(nativeName, args) {
     const cmd = args.CommandLine ?? args.commandLine ?? args.cmd ?? args.Command
     if (typeof cmd === 'string') return { ...args, command: cmd }
   }
-  if (PATH_ARG_TOOLS.has(nativeName) && typeof args?.Path === 'string' && !args.file_path) {
+  // `Path` is what the tool acts on, so it replaces any `file_path` sent beside it.
+  if (PATH_ARG_TOOLS.has(nativeName) && typeof args?.Path === 'string') {
     return { ...args, file_path: args.Path }
   }
   return args ?? {}
@@ -923,7 +924,8 @@ export async function decide(payload, event, env = process.env) {
     // send no `result` leave just the error string, or nothing.
     let outputStr = [call.error, call.result].filter(Boolean).join('\n')
     if (Buffer.byteLength(outputStr, 'utf8') > POST_HOOK_PAYLOAD_CEILING) {
-      outputStr = outputStr.slice(0, POST_HOOK_PAYLOAD_CEILING)
+      // Cut by bytes, dropping a character split by the cut.
+      outputStr = Buffer.from(outputStr, 'utf8').subarray(0, POST_HOOK_PAYLOAD_CEILING).toString('utf8').replace(/\uFFFD$/, '')
     }
     let data
     try {
@@ -1018,6 +1020,8 @@ export async function decide(payload, event, env = process.env) {
 
 export async function runHook(eventArg) {
   let raw = ''
+  // Tool output can span many chunks: decode across them, not one by one.
+  process.stdin.setEncoding('utf8')
   for await (const chunk of process.stdin) raw += chunk
   let payload = {}
   try { payload = JSON.parse(raw) } catch { /* empty or non-JSON stdin — still answer */ }
@@ -1028,16 +1032,24 @@ export async function runHook(eventArg) {
   } catch (error) {
     // The harness ignores a failing hook and runs the call, so a crash must
     // carry our own posture: interactive proceeds with a loud trace,
-    // unattended tiers get an explicit deny. Only PreToolUse can block.
+    // unattended tiers get an explicit deny. A machine that has never reached
+    // ACP proceeds on every tier unless the operator chose to fail closed.
+    // Only PreToolUse can block; the other events answer in their own shape.
     lapseLine({ kind: 'HOOK_ERROR', detail: error?.message })
     const detail = error?.message ?? 'unknown'
     // readConfig can return null (a config.json holding `null`), which may be the crash itself.
     const { tier } = resolveAttended(process.env, readConfig() ?? {})
-    if (canonEvent(eventArg) === 'PreToolUse' && tier !== 'interactive') {
+    const event = canonEvent(eventArg)
+    const dir = acpDir(process.env)
+    if (event === 'Stop') {
+      result = { out: ALLOW_STOP, warn: `[ACP] hook error (${detail}) — no session receipt` }
+    } else if (event === 'PostToolUse') {
+      result = { out: {}, warn: `[ACP] hook error (${detail}) — the call's audit record may be missing` }
+    } else if (tier === 'interactive' || (neverConnected(dir) && !operatorFailClosed(dir, process.env))) {
+      result = { out: ALLOW, warn: `[ACP] hook error (${detail}) — call proceeded WITHOUT policy check` }
+    } else {
       const reason = `[ACP] Hook error (${detail}) — ${tier} tier stays blocked when policy can't be consulted (fail-closed for unattended agents; interactive sessions fail open).`
       result = { out: encodeDeny(reason), warn: reason }
-    } else {
-      result = { out: ALLOW, warn: `[ACP] hook error (${detail}) — call proceeded WITHOUT policy check` }
     }
   }
   if (result.warn) process.stderr.write(result.warn + '\n')
