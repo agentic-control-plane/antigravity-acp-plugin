@@ -18,6 +18,8 @@ The installer detects Antigravity, places the hook at `~/.acp/hooks/antigravity/
 
 **Verify it:** Start Antigravity without `--dangerously-skip-permissions`. Check `/hooks`, then ask the agent to run `pwd` using `run_command`. Look for the decision in [Activity → Calls](https://cloud.agenticcontrolplane.com/activity). That entry shows the hook ran.
 
+**Upgrade from 0.4.0 or earlier** if the path to `hook.mjs` contains a space or goes through a symlinked folder (for example, a home folder with a space in its name). Those versions exit without an answer there, so calls run unchecked and no warning appears. Re-run the installer to update.
+
 ### Manual install
 
 ~~~bash
@@ -79,7 +81,7 @@ Live-verified end to end (agy 1.1.21, 2026-08-26): the hook fires in real turns 
 node --test test/*.test.mjs
 ~~~
 
-110 offline tests against a mock gateway: payload parsing, canonical mapping, deny/force_ask/allow, both fail postures, crash handling, config-file tier resolution, retry discipline, PostToolUse noise filtering, receipts. The network tests run against a local CONNECT proxy and TLS stub, using a throwaway localhost certificate made with `openssl` at run time; they are skipped when `openssl` is not installed.
+117 offline tests against a mock gateway: entry from paths with spaces and symlinks, payload parsing, canonical mapping, deny/force_ask/allow, both fail postures, crash handling, config-file tier resolution, retry discipline, PostToolUse noise filtering, receipts. The network tests run against a local CONNECT proxy and TLS stub, using a throwaway localhost certificate made with `openssl` at run time; they are skipped when `openssl` is not installed.
 
 ## Proxies and company certificates
 

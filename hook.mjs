@@ -53,9 +53,10 @@
  * gets it.
  */
 
-import { accessSync, appendFileSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, lstatSync, statSync, openSync, fstatSync, closeSync, writeSync, fchmodSync, renameSync, constants } from 'node:fs'
+import { accessSync, appendFileSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, lstatSync, statSync, openSync, fstatSync, closeSync, writeSync, fchmodSync, renameSync, realpathSync, constants } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, isAbsolute } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 // acp-net:begin
 // Network route for calls to ACP.
@@ -538,7 +539,7 @@ export function acpFetch(url, init, opts) {
 }
 // acp-net:end
 
-export const HOOK_VERSION = '0.4.0'
+export const HOOK_VERSION = '0.4.1'
 
 /** 200 KB ceiling on payload content sent for post-hoc audit (matches the backend). */
 const POST_HOOK_PAYLOAD_CEILING = 200 * 1024
@@ -1058,7 +1059,22 @@ export async function runHook(eventArg) {
   // and ignores the output, a deny included. Decisions travel in JSON only.
 }
 
+/**
+ * True when `argvPath` (process.argv[1]) names this module. Compares file
+ * paths, never URL text: a URL percent-encodes spaces, and argv keeps a
+ * symlinked folder that import.meta.url has resolved. A false "no" is silent
+ * and lets the call run unchecked, so a path that cannot be resolved is still
+ * compared as written. `toPath` and `realpath` are replaceable for tests.
+ */
+export function isEntryPoint(moduleUrl, argvPath, { toPath = fileURLToPath, realpath = realpathSync } = {}) {
+  if (!argvPath) return false
+  const real = (p) => {
+    try { return realpath(p) } catch { return p }
+  }
+  return real(toPath(moduleUrl)) === real(argvPath)
+}
+
 // Only run the CLI when invoked directly — tests import decide() without I/O.
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isEntryPoint(import.meta.url, process.argv[1])) {
   runHook(process.argv[2])
 }
